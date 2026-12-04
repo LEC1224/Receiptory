@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "merchant": {"type": "integer"},
+    "date": {"type": "integer"},
+    "total": {"type": "integer"},
+    "items": {"type": "array", "items": {"type": "integer"}}
+  },
+  "required": ["merchant", "date", "total", "items"]
+}
