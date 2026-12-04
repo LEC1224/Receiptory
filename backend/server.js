@@ -5,7 +5,8 @@ const path = require("path");
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
-const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+const DEFAULT_MODEL = "gpt-6-luna";
+const OPENAI_MODEL = process.env.OPENAI_MODEL || DEFAULT_MODEL;
 const OPENAI_URL = "https://api.openai.com/v1/responses";
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES || 25 * 1024 * 1024);
 const PACKAGE_NAME = process.env.GOOGLE_PLAY_PACKAGE_NAME || "se.lecani.Receiptory";
@@ -312,7 +313,7 @@ function buildTextFormat() {
           merchant: { type: "string" },
           date: {
             type: "string",
-            description: "Receipt date in YYYY-MM-DD format. If unknown, use today's best estimate from the receipt context.",
+            description: "Purchase date as YYYY-MM-DD, or an empty string if unreadable.",
           },
           total: { type: "number" },
           raw_text: {
@@ -356,10 +357,12 @@ function buildTextFormat() {
   };
 }
 
-function buildOpenAiRequest(payload) {
+function buildOpenAiRequest(payload, model = OPENAI_MODEL) {
   const categories = Array.isArray(payload.categories) ? payload.categories : [];
   return {
-    model: OPENAI_MODEL,
+    model,
+    store: false,
+    ...(model === DEFAULT_MODEL ? { reasoning: { effort: "none" } } : {}),
     instructions: buildInstructions(categories, payload.allow_new_categories !== false),
     input: [
       {
@@ -380,18 +383,24 @@ function buildOpenAiRequest(payload) {
   };
 }
 
-function extractOutputText(openAiResponse) {
+function readExtraction(openAiResponse) {
+  const incomplete = new Error("OpenAI did not return a complete receipt. No scan credit was used.");
+  incomplete.status = 502;
+  if (openAiResponse?.status !== "completed" || !Array.isArray(openAiResponse.output)) throw incomplete;
   for (const output of openAiResponse.output || []) {
     if (output.type !== "message") {
       continue;
     }
     for (const content of output.content || []) {
       if (content.type === "output_text") {
-        return content.text || "{}";
+        let receipt;
+        try { receipt = JSON.parse(content.text); } catch { throw incomplete; }
+        if (!receipt || !REQUIRED_FIELDS.every(field => Object.hasOwn(receipt, field))) throw incomplete;
+        return receipt;
       }
     }
   }
-  return "{}";
+  throw incomplete;
 }
 
 async function extractReceipt(payload) {
@@ -406,23 +415,30 @@ async function extractReceipt(payload) {
   const userId = safeUserId(payload.user_id);
   ensureScanCredits(userId);
 
-  const openAiResponse = await fetch(OPENAI_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(buildOpenAiRequest(payload)),
-  });
-  const responseText = await openAiResponse.text();
-  if (!openAiResponse.ok) {
-    const error = new Error(`OpenAI request failed: ${responseText}`);
-    error.status = 502;
+  const deadline = AbortSignal.timeout(60_000);
+  let upstream;
+  try {
+    const response = await fetch(OPENAI_URL, {
+      method: "POST",
+      signal: deadline,
+      headers: {
+        Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(buildOpenAiRequest(payload)),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("Provider request failed.");
+    }
+    upstream = await response.json();
+  } catch {
+    const error = new Error(deadline.aborted ? "OpenAI timed out. No scan credit was used."
+      : "OpenAI could not complete the request. No scan credit was used.");
+    error.status = deadline.aborted ? 504 : 502;
     throw error;
   }
-
-  const outputText = extractOutputText(JSON.parse(responseText));
-  const extraction = JSON.parse(outputText);
+  const extraction = readExtraction(upstream);
   debitScanCredit(userId);
   return extraction;
 }
@@ -482,6 +498,10 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Receiptory backend listening on http://${HOST}:${PORT}`);
-});
+if (require.main === module) {
+  server.listen(PORT, HOST, () => {
+    console.log(`Receiptory backend listening on http://${HOST}:${PORT}`);
+  });
+}
+
+module.exports = { buildOpenAiRequest, server };

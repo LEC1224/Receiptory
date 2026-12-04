@@ -1,8 +1,10 @@
 # Receiptory AI backend
 
-> Legacy service for Receiptory 0.1.x. Receiptory 0.2.0 and later scan on the phone and do not use this backend.
+> This service supports Receiptory 0.1.x photo scans and scan credits. For a current installation, choose a provider in the app’s Settings. The personal Codex connection uses the [Codex companion](../companion/README.md).
 
 This backend runs on your Windows PC and keeps the OpenAI API key off the Android device. The Android app sends receipt photos and category names to this service, then this service calls OpenAI and returns the structured receipt JSON.
+
+The default model is `gpt-6-luna` with reasoning disabled. Existing installations with `OPENAI_MODEL` set keep their selected model. Update that setting and restart the service to pick up the new default. The service uses one Responses API call per scan and allows up to 60 seconds for the photograph and full transcription. A provider failure, timeout or incomplete response costs zero scan credits.
 
 ## Requirements
 
