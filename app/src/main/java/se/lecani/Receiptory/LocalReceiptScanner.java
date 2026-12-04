@@ -32,6 +32,8 @@ final class LocalReceiptScanner implements AutoCloseable {
         boolean isCancelled();
         default void onProgress(Stage stage) {}
         default void onPass(PassReport pass) {}
+        default void onReadingReady(ReceiptExtraction first) {}
+        default boolean useCurrentReading() { return false; }
     }
 
     static final class PassReport {
@@ -128,6 +130,7 @@ final class LocalReceiptScanner implements AutoCloseable {
         private ReceiptExtraction mergedResult;
         private ReceiptImagePreparation.Paper paper;
         private boolean paperwork;
+        private boolean offeredReading;
         private int passes;
         private long pixels;
         private double skew = Double.NaN;
@@ -191,7 +194,7 @@ final class LocalReceiptScanner implements AutoCloseable {
             }
             control.onProgress(Stage.CHECKING);
             ReceiptExtraction result = ReceiptScanSelection.choose(observations, croppedQuantities);
-            return verifyDescriptions(verifyPrice(result));
+            return control.useCurrentReading() ? result : verifyDescriptions(verifyPrice(result));
         }
 
         private ReceiptExtraction verifyPrice(ReceiptExtraction result) throws IOException {
@@ -265,7 +268,7 @@ final class LocalReceiptScanner implements AutoCloseable {
         private ReceiptExtraction verifyDescriptions(ReceiptExtraction result) throws IOException {
             long now = SystemClock.elapsedRealtime();
             long deadline = Math.min(start + RECOVERY_MILLIS, now + 750);
-            if (!detailReads || paperwork || pending != null || result.cardSlip || result.itemsNeedReview
+            if (control.useCurrentReading() || !detailReads || paperwork || pending != null || result.cardSlip || result.itemsNeedReview
                     || now + 150 >= deadline || !result.issues.containsKey(ReceiptExtraction.Field.ITEMS)) return result;
             int attempted = 0;
             for (int index = 0; index < result.items.size() && attempted < 3; index++) {
@@ -327,7 +330,7 @@ final class LocalReceiptScanner implements AutoCloseable {
         }
 
         private boolean canRead() {
-            return passes < MAX_PASSES && pixels < MAX_PIXELS
+            return !control.useCurrentReading() && passes < MAX_PASSES && pixels < MAX_PIXELS
                     && SystemClock.elapsedRealtime() - start < RECOVERY_MILLIS && pending == null;
         }
 
@@ -506,12 +509,19 @@ final class LocalReceiptScanner implements AutoCloseable {
                     result.getText(), words));
             if (words.isEmpty()) return;
             if (anchor.isEmpty()) anchor = words;
+            ReceiptExtraction wholeReading = null;
             if (whole) {
                 ReceiptExtraction reading = ReceiptParser.parse(words, locale);
+                wholeReading = reading;
                 observations.add(reading);
                 if (reading.totalMinor == null && observations.stream().noneMatch(r -> r.totalMinor != null)) {
                     paperwork = ReceiptDocument.isNonReceipt(reading.rawText);
                     if (paperwork) return;
+                }
+                if (!offeredReading && (reading.totalMinor != null || !reading.items.isEmpty()
+                        || (!reading.merchant.isEmpty() && !reading.date.isEmpty()))) {
+                    offeredReading = true;
+                    control.onReadingReady(reading);
                 }
             } else if (name.equals("Item table") || name.equals("Item table contrast")) {
                 ReceiptExtraction base = best();
@@ -530,6 +540,7 @@ final class LocalReceiptScanner implements AutoCloseable {
             }
             if (merged.isEmpty()) {
                 merged = words;
+                mergedResult = wholeReading;
                 return;
             }
             float[] corners = ReceiptImagePreparation.rectangle(region.left, region.top, region.right, region.bottom);
@@ -605,7 +616,7 @@ final class LocalReceiptScanner implements AutoCloseable {
             while (true) {
                 checkCancelled(control);
                 long remaining = deadline - SystemClock.elapsedRealtime();
-                if (remaining <= 0) throw new ScanTimeout();
+                if (remaining <= 0 || control.useCurrentReading()) throw new ScanTimeout();
                 // A native OCR call cannot be cancelled. Keep checking until it returns or
                 // detach the UI operation while the task still owns the bitmap.
                 if (finished.await(Math.min(remaining, 100L), TimeUnit.MILLISECONDS)) {

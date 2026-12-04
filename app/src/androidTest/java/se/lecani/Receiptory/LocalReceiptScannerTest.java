@@ -97,6 +97,27 @@ public class LocalReceiptScannerTest {
         }
     }
 
+    @Test public void usableFirstReadingDoesNotWaitForDateRecovery() throws Exception {
+        Context app = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        File photo = receiptPhoto(app, false, "WILLYS KISTA", "HAVREMJOLK\t21,90", "ATT BETALA\t21,90 SEK");
+        AtomicInteger passes = new AtomicInteger();
+        try (LocalReceiptScanner scanner = new LocalReceiptScanner()) {
+            ReceiptExtraction quick = scanner.scan(photo, Locale.US, new LocalReceiptScanner.Control() {
+                boolean ready;
+                public boolean isCancelled() { return false; }
+                public void onPass(LocalReceiptScanner.PassReport pass) { passes.incrementAndGet(); }
+                public void onReadingReady(ReceiptExtraction first) { ready = true; }
+                public boolean useCurrentReading() { return ready; }
+            });
+            assertEquals(1, passes.get());
+            assertEquals(21.90, quick.total, .001);
+            assertTrue(quick.date.isEmpty());
+            assertTrue(quick.issues.containsKey(ReceiptExtraction.Field.DATE));
+        } finally {
+            photo.delete();
+        }
+    }
+
     @Test public void inspectionReportWithoutAPurchaseStopsAfterTheFirstReadablePass() throws Exception {
         Context app = InstrumentationRegistry.getInstrumentation().getTargetContext();
         File photo = receiptPhoto(app, false, "VEHICLE INSPECTION REPORT", "Example Garage",

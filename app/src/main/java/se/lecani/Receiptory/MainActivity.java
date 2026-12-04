@@ -1400,7 +1400,13 @@ public class MainActivity extends ComponentActivity {
         TextView status = subtitle("Preparing receipt…");
         status.setGravity(Gravity.CENTER);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        ScanSession session = new ScanSession(receiptId, capturePath, archived, status);
+        Button useReading = secondaryButton("Use current reading");
+        useReading.setVisibility(View.GONE);
+        ScanSession session = new ScanSession(receiptId, capturePath, archived, status, useReading);
+        useReading.setOnClickListener(v -> {
+            session.useReading = true;
+            useReading.setEnabled(false);
+        });
         activeScan = session;
         Runnable cancelScan = () -> {
             session.cancelled = true;
@@ -1412,6 +1418,7 @@ public class MainActivity extends ComponentActivity {
         currentBackAction = cancelScan;
         loading.addView(new ProgressBar(this));
         loading.addView(status, matchWrap());
+        loading.addView(useReading, compactButtonParams());
         Button cancel = secondaryButton("Cancel scan");
         cancel.setOnClickListener(view -> cancelScan.run());
         loading.addView(cancel, compactButtonParams());
@@ -1430,14 +1437,33 @@ public class MainActivity extends ComponentActivity {
         final String capturePath;
         final boolean archived;
         final TextView status;
+        final Button accept;
+        volatile boolean useReading;
         volatile boolean cancelled;
         volatile String prefix = "";
 
-        ScanSession(String receiptId, String capturePath, boolean archived, TextView status) {
+        ScanSession(String receiptId, String capturePath, boolean archived, TextView status, Button accept) {
             this.receiptId = receiptId;
             this.capturePath = capturePath;
             this.archived = archived;
             this.status = status;
+            this.accept = accept;
+        }
+
+        @Override public boolean useCurrentReading() { return useReading; }
+
+        @Override public void onReadingReady(ReceiptExtraction first) {
+            if (receiptId == null && capturePath == null) return;
+            runOnUiThread(() -> {
+                if (activeScan != this || cancelled) return;
+                String summary = first.merchant;
+                if (first.total != null) {
+                    if (!summary.isEmpty()) summary += " · ";
+                    summary += money(first.total, ReceiptCurrency.effective(first.currencyCode, settingsStore.getCurrencyCode()));
+                }
+                accept.setText(summary.isEmpty() ? "Use current reading" : "Use current reading\n" + summary);
+                accept.setVisibility(View.VISIBLE);
+            });
         }
 
         @Override
