@@ -36,14 +36,22 @@ public class SettingsStore {
         preferences.edit().putBoolean(KEY_ALLOW_AI_NEW_CATEGORIES, allow).apply();
     }
 
-    String categoryForMerchant(String merchant) {
+    String categoryForMerchant(String merchantId, String merchant) {
+        String canonical = merchantId.isEmpty() ? ReceiptCategorizer.merchantId(merchant) : merchantId;
+        if (!canonical.isEmpty()) {
+            String category = preferences.getString(MERCHANT_CATEGORY_PREFIX + "id:" + canonical, "");
+            if (!category.isEmpty()) return category;
+        }
         return preferences.getString(MERCHANT_CATEGORY_PREFIX + ReceiptParser.key(merchant), "");
     }
 
-    void rememberCategory(String merchant, String categoryId) {
+    void rememberCategory(String merchantId, String merchant, String categoryId) {
         String key = ReceiptParser.key(merchant);
         if (!key.isEmpty() && !"receipt".equals(key) && !"unknown merchant".equals(key)) {
-            preferences.edit().putString(MERCHANT_CATEGORY_PREFIX + key, categoryId).apply();
+            String canonical = merchantId.isEmpty() ? ReceiptCategorizer.merchantId(merchant) : merchantId;
+            SharedPreferences.Editor editor = preferences.edit().putString(MERCHANT_CATEGORY_PREFIX + key, categoryId);
+            if (!canonical.isEmpty()) editor.putString(MERCHANT_CATEGORY_PREFIX + "id:" + canonical, categoryId);
+            editor.apply();
         }
     }
 
@@ -54,14 +62,12 @@ public class SettingsStore {
         } catch (IllegalArgumentException ignored) {
         }
         String code = preferences.getString(KEY_CURRENCY, fallback);
-        if (code == null || code.trim().isEmpty()) {
-            return fallback;
-        }
-        return code.trim().toUpperCase(Locale.ROOT);
+        String validated = ReceiptCurrency.validCode(code);
+        return validated.isEmpty() ? fallback : validated;
     }
 
     public void setCurrencyCode(String currencyCode) {
-        String cleanCode = currencyCode == null ? "" : currencyCode.trim().toUpperCase(Locale.ROOT);
+        String cleanCode = ReceiptCurrency.validCode(currencyCode);
         preferences.edit().putString(KEY_CURRENCY, cleanCode).apply();
     }
 

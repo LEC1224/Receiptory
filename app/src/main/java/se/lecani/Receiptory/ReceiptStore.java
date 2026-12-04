@@ -2,6 +2,7 @@ package se.lecani.Receiptory;
 
 import android.content.Context;
 import android.net.Uri;
+import android.util.AtomicFile;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -187,10 +188,33 @@ public class ReceiptStore {
         }
     }
 
+    void addScannedReceipt(Receipt receipt) throws IOException {
+        receipts.add(receipt);
+        try {
+            saveOrThrow();
+        } catch (IOException failure) {
+            receipts.remove(receipt);
+            throw failure;
+        }
+    }
+
+    void replaceScannedReceipt(Receipt expected, Receipt updated) throws IOException {
+        int index = receipts.indexOf(expected);
+        if (index < 0) throw new IOException("Receipt changed while scanning.");
+        receipts.set(index, updated);
+        try {
+            saveOrThrow();
+        } catch (IOException failure) {
+            receipts.set(index, expected);
+            throw failure;
+        }
+    }
+
     public void moveReceipt(String receiptId, String categoryId) {
         Receipt receipt = getReceipt(receiptId);
         if (receipt != null && getCategory(categoryId) != null) {
             receipt.categoryId = categoryId;
+            receipt.scanDetails.suggestedCategory = false;
             save();
         }
     }
@@ -266,7 +290,7 @@ public class ReceiptStore {
     }
 
     public File savePhoto(Uri sourceUri) throws IOException {
-        String fileName = "receipt_" + System.currentTimeMillis() + ".jpg";
+        String fileName = "receipt_" + UUID.randomUUID() + ".jpg";
         File destination = new File(photoDirectory, fileName);
         try (InputStream input = context.getContentResolver().openInputStream(sourceUri);
              FileOutputStream output = new FileOutputStream(destination)) {
@@ -278,6 +302,9 @@ public class ReceiptStore {
             while ((read = input.read(buffer)) != -1) {
                 output.write(buffer, 0, read);
             }
+        } catch (IOException failure) {
+            destination.delete();
+            throw failure;
         }
         return destination;
     }
@@ -285,13 +312,7 @@ public class ReceiptStore {
     public void exportBackup(OutputStream target) throws IOException, JSONException {
         try (ZipOutputStream zip = new ZipOutputStream(target)) {
             zip.putNextEntry(new ZipEntry(BACKUP_DATABASE_ENTRY));
-            if (databaseFile.exists()) {
-                try (FileInputStream input = new FileInputStream(databaseFile)) {
-                    copy(input, zip);
-                }
-            } else {
-                zip.write(databaseJson().getBytes(StandardCharsets.UTF_8));
-            }
+            zip.write(databaseJson().getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
 
             Set<String> exportedPhotos = new HashSet<>();
@@ -390,13 +411,8 @@ public class ReceiptStore {
         categories.clear();
         receipts.clear();
 
-        if (!databaseFile.exists()) {
-            ensureDefaultCategories();
-            return;
-        }
-
         try {
-            JSONObject root = new JSONObject(readFile(databaseFile));
+            JSONObject root = new JSONObject(new String(new AtomicFile(databaseFile).readFully(), StandardCharsets.UTF_8));
             JSONArray categoryArray = root.optJSONArray("categories");
             if (categoryArray != null) {
                 for (int index = 0; index < categoryArray.length(); index++) {
@@ -426,10 +442,26 @@ public class ReceiptStore {
 
     private void save() {
         try {
-            try (FileOutputStream output = new FileOutputStream(databaseFile)) {
-                output.write(databaseJson().getBytes(StandardCharsets.UTF_8));
-            }
-        } catch (JSONException | IOException ignored) {
+            saveOrThrow();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void saveOrThrow() throws IOException {
+        byte[] data;
+        try {
+            data = databaseJson().getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException failure) {
+            throw new IOException("Could not serialize receipts.", failure);
+        }
+        AtomicFile file = new AtomicFile(databaseFile);
+        FileOutputStream output = file.startWrite();
+        try {
+            output.write(data);
+            file.finishWrite(output);
+        } catch (IOException failure) {
+            file.failWrite(output);
+            throw failure;
         }
     }
 
@@ -566,6 +598,7 @@ public class ReceiptStore {
                 receipt.aiScanError
         );
         copied.itemsNeedReview = receipt.itemsNeedReview;
+        copied.scanDetails = receipt.scanDetails.copy();
         return copied;
     }
 

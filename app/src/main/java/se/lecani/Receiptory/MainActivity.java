@@ -11,8 +11,13 @@ import android.content.res.Configuration;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -29,7 +34,6 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
@@ -40,12 +44,14 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.PopupMenu;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
@@ -56,6 +62,9 @@ import androidx.camera.core.Preview;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.exifinterface.media.ExifInterface;
 
 import com.google.common.util.concurrent.ListenableFuture;
@@ -63,6 +72,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
 import java.text.NumberFormat;
 import java.text.Normalizer;
 import java.text.SimpleDateFormat;
@@ -75,9 +85,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+import static se.lecani.Receiptory.ReceiptExtraction.Field.*;
 
 public class MainActivity extends ComponentActivity {
     private static final int CAMERA_PERMISSION_REQUEST = 42;
@@ -107,16 +121,21 @@ public class MainActivity extends ComponentActivity {
     private ImageCapture imageCapture;
     private DateFilter activeFilter = DateFilter.all();
     private Palette palette;
-    private int bottomInset = 0;
-    private String fullscreenReceiptId;
     private String storageSearchQuery = "";
     private Runnable currentBackAction;
+    private final OnBackPressedCallback pageBackCallback = new OnBackPressedCallback(false) {
+        @Override
+        public void handleOnBackPressed() {
+            currentBackAction.run();
+        }
+    };
     private ImageButton shutterButton;
     private ProgressBar shutterProgress;
     private boolean captureInProgress = false;
     private ActivityResultLauncher<String> createBackupLauncher;
     private ActivityResultLauncher<String[]> restoreBackupLauncher;
     private boolean pendingRestoreReplace = false;
+    private ScanSession activeScan;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -129,13 +148,33 @@ public class MainActivity extends ComponentActivity {
         applySystemBars();
 
         root = new FrameLayout(this);
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            bottomInset = insets.getSystemWindowInsetBottom();
-            view.setPadding(0, 0, 0, bottomInset);
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
+            Insets safeArea = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            view.setPadding(safeArea.left, safeArea.top, safeArea.right, safeArea.bottom);
             return insets;
         });
+        getOnBackPressedDispatcher().addCallback(this, pageBackCallback);
         setContentView(root);
-        showCamera();
+        String receiptId = savedInstanceState == null ? null : savedInstanceState.getString("scanReceipt");
+        String capturePath = savedInstanceState == null ? null : savedInstanceState.getString("scanCapture");
+        if (receiptId != null && receiptStore.getReceipt(receiptId) != null) {
+            showReceiptDetail(receiptId, savedInstanceState.getBoolean("scanArchived"));
+        } else if (capturePath != null && new File(capturePath).isFile()) {
+            showCaptureReview(new File(capturePath));
+        } else {
+            showCamera();
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle state) {
+        if (activeScan != null) {
+            state.putString("scanReceipt", activeScan.receiptId);
+            state.putString("scanCapture", activeScan.capturePath);
+            state.putBoolean("scanArchived", activeScan.archived);
+        }
+        super.onSaveInstanceState(state);
     }
 
     private void registerBackupRestoreLaunchers() {
@@ -166,6 +205,10 @@ public class MainActivity extends ComponentActivity {
 
     @Override
     protected void onDestroy() {
+        if (activeScan != null) {
+            activeScan.cancelled = true;
+            activeScan = null;
+        }
         super.onDestroy();
         cameraExecutor.shutdown();
         receiptExecutor.execute(receiptScanner::close);
@@ -173,24 +216,8 @@ public class MainActivity extends ComponentActivity {
         imageExecutor.shutdown();
     }
 
-    @Override
-    public void onBackPressed() {
-        if (fullscreenReceiptId != null) {
-            String receiptId = fullscreenReceiptId;
-            fullscreenReceiptId = null;
-            showReceiptDetail(receiptId);
-            return;
-        }
-        if (currentBackAction != null) {
-            currentBackAction.run();
-            return;
-        }
-        super.onBackPressed();
-    }
-
     private void showCamera() {
         currentBackAction = null;
-        fullscreenReceiptId = null;
         captureInProgress = false;
         shutterButton = null;
         shutterProgress = null;
@@ -263,7 +290,7 @@ public class MainActivity extends ComponentActivity {
                 ProcessCameraProvider provider = providerFuture.get();
                 Preview preview = new Preview.Builder().build();
                 imageCapture = new ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .build();
 
                 provider.unbindAll();
@@ -346,33 +373,41 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void submitReceipt(File photoFile) {
-        showLoading("Reading receipt on this device…");
+        ScanSession session = beginScan(null, photoFile.getAbsolutePath(), false, () -> showCaptureReview(photoFile));
+        if (session == null) return;
         receiptExecutor.execute(() -> {
             try {
-                ReceiptExtraction extraction = receiptScanner.scan(photoFile, Locale.getDefault());
+                ReceiptExtraction extraction = receiptScanner.scan(photoFile, Locale.getDefault(), session);
+                if (session.cancelled) return;
                 File storedPhoto = receiptStore.savePhoto(Uri.fromFile(photoFile));
-                long now = System.currentTimeMillis();
-                Receipt receipt = new Receipt(
-                        UUID.randomUUID().toString(),
-                        resolveCategoryId(extraction.merchant, extraction.items),
-                        extraction.merchant,
-                        extraction.date,
-                        extraction.total,
-                        storedPhoto.getAbsolutePath(),
-                        extraction.items,
-                        extraction.rawText,
-                        now,
-                        false,
-                        Receipt.AI_SCAN_EXTRACTED,
-                        now,
-                        ""
-                );
-                receipt.itemsNeedReview = extraction.itemsNeedReview;
-                receiptStore.addReceipt(receipt);
-                afterReceiptWork(() -> showReceiptDetail(receipt.id));
+                runOnUiThread(() -> {
+                    if (!finishScan(session)) {
+                        storedPhoto.delete();
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    Receipt receipt = new Receipt(UUID.randomUUID().toString(),
+                            resolveCategoryId(extraction.merchantId, extraction.merchant, extraction.items),
+                            extraction.merchant, extraction.date, extraction.total, storedPhoto.getAbsolutePath(),
+                            extraction.items, extraction.rawText, now, false, Receipt.AI_SCAN_EXTRACTED, now, "");
+                    for (ReceiptExtraction.Field field : ReceiptExtraction.Field.values()) {
+                        receipt.scanDetails.apply(extraction, field);
+                    }
+                    receipt.scanDetails.suggestedCategory = rememberedCategory(extraction.merchantId, extraction.merchant) == null;
+                    receipt.itemsNeedReview = extraction.itemsNeedReview;
+                    try {
+                        receiptStore.addScannedReceipt(receipt);
+                        showReceiptDetail(receipt.id);
+                    } catch (java.io.IOException failure) {
+                        storedPhoto.delete();
+                        toast("Could not save the scanned receipt.");
+                        showCaptureReview(photoFile);
+                    }
+                });
             } catch (Exception exception) {
-                afterReceiptWork(() -> {
-                    toast(exception.getMessage());
+                runOnUiThread(() -> {
+                    if (!finishScan(session)) return;
+                    toast("Scan failed: " + exception.getMessage());
                     showCaptureReview(photoFile);
                 });
             }
@@ -399,6 +434,7 @@ public class MainActivity extends ComponentActivity {
                         0,
                         ""
                 );
+                receipt.scanDetails.suggestedCategory = true;
                 receiptStore.addReceipt(receipt);
                 afterReceiptWork(() -> showEditReceipt(receipt.id));
             } catch (Exception exception) {
@@ -418,20 +454,30 @@ public class MainActivity extends ComponentActivity {
         });
     }
 
-    private String resolveCategoryId(String merchant, List<ReceiptItem> items) {
-        Category remembered = receiptStore.getCategory(settingsStore.categoryForMerchant(merchant));
+    private Category rememberedCategory(String merchantId, String merchant) {
+        return receiptStore.getCategory(settingsStore.categoryForMerchant(merchantId, merchant));
+    }
+
+    private String resolveCategoryId(String merchantId, String merchant, List<ReceiptItem> items) {
+        Category remembered = rememberedCategory(merchantId, merchant);
         if (remembered != null) {
             return remembered.id;
         }
-        String name = ReceiptCategorizer.suggest(merchant, items);
+        String name = ReceiptCategorizer.suggest(merchantId, merchant, items);
+        String existing = categoryIdForName(name);
+        if (existing != null) return existing;
+        return settingsStore.allowSuggestedCategories()
+                ? receiptStore.addAiSuggestedCategory(name).id
+                : defaultCategoryId();
+    }
+
+    private String categoryIdForName(String name) {
         for (Category category : receiptStore.getCategories()) {
             if (category.name.equalsIgnoreCase(name)) {
                 return category.id;
             }
         }
-        return settingsStore.allowSuggestedCategories()
-                ? receiptStore.addAiSuggestedCategory(name).id
-                : defaultCategoryId();
+        return null;
     }
 
     private String defaultCategoryId() {
@@ -697,7 +743,8 @@ public class MainActivity extends ComponentActivity {
 
         ScrollView scrollView = page(category.icon + " " + category.name, this::showCategories);
         LinearLayout content = (LinearLayout) scrollView.getChildAt(0);
-        content.addView(subtitle("Total spent: " + money(receiptStore.totalForCategory(categoryId, activeFilter))));
+        content.addView(subtitle("Total spent: " + formatTotals(spendingByCurrency(
+                receiptStore.getReceiptsForCategory(categoryId), activeFilter))));
 
         Button editCategory = iconButtonText(R.drawable.ic_edit, "Edit category");
         content.addView(editCategory, compactButtonParams());
@@ -730,13 +777,7 @@ public class MainActivity extends ComponentActivity {
         LinearLayout content = (LinearLayout) scrollView.getChildAt(0);
 
         List<Receipt> archivedReceipts = receiptStore.getArchivedReceipts();
-        double total = 0;
-        for (Receipt receipt : archivedReceipts) {
-            if (activeFilter.matches(receipt.date)) {
-                total += receipt.totalForSummaries();
-            }
-        }
-        content.addView(subtitle("Archived total: " + money(total)));
+        content.addView(subtitle("Archived total: " + formatTotals(spendingByCurrency(archivedReceipts, activeFilter))));
         content.addView(chip("Filter: " + activeFilter.label()));
 
         if (archivedReceipts.isEmpty()) {
@@ -744,15 +785,17 @@ public class MainActivity extends ComponentActivity {
             return;
         }
 
-        Map<String, Double> categoryTotals = new HashMap<>();
+        Map<String, Map<String, Double>> categoryTotals = new java.util.TreeMap<>();
         int visibleReceipts = 0;
         for (Receipt receipt : archivedReceipts) {
             if (!activeFilter.matches(receipt.date)) {
                 continue;
             }
             visibleReceipts++;
-            double categoryTotal = categoryTotals.containsKey(receipt.categoryId) ? categoryTotals.get(receipt.categoryId) : 0;
-            categoryTotals.put(receipt.categoryId, categoryTotal + receipt.totalForSummaries());
+            if (hasSummaryAmount(receipt)) {
+                categoryTotals.computeIfAbsent(currencyFor(receipt), code -> new HashMap<>())
+                        .merge(receipt.categoryId, receipt.totalForSummaries(), Double::sum);
+            }
         }
         if (visibleReceipts == 0) {
             content.addView(subtitle("No archived receipts match this filter."));
@@ -760,13 +803,16 @@ public class MainActivity extends ComponentActivity {
         }
 
         content.addView(label("Archived category totals"));
-        List<Map.Entry<String, Double>> rankedCategories = new ArrayList<>(categoryTotals.entrySet());
-        Collections.sort(rankedCategories, (left, right) -> Double.compare(right.getValue(), left.getValue()));
-        double maxCategoryTotal = rankedCategories.isEmpty() ? 0 : rankedCategories.get(0).getValue();
-        for (Map.Entry<String, Double> entry : rankedCategories) {
-            Category category = receiptStore.getCategory(entry.getKey());
-            String name = category == null ? "Deleted category" : category.icon + " " + category.name;
-            content.addView(categorySpendRow(name, entry.getValue(), maxCategoryTotal), matchWrap());
+        for (Map.Entry<String, Map<String, Double>> group : categoryTotals.entrySet()) {
+            if (categoryTotals.size() > 1) content.addView(subtitle(group.getKey()));
+            List<Map.Entry<String, Double>> ranked = new ArrayList<>(group.getValue().entrySet());
+            ranked.sort((left, right) -> Double.compare(right.getValue(), left.getValue()));
+            double max = ranked.get(0).getValue();
+            for (Map.Entry<String, Double> entry : ranked) {
+                Category category = receiptStore.getCategory(entry.getKey());
+                String name = category == null ? "Deleted category" : category.icon + " " + category.name;
+                content.addView(categorySpendRow(name, entry.getValue(), max, group.getKey()), matchWrap());
+            }
         }
 
         content.addView(label("Receipts"));
@@ -813,8 +859,9 @@ public class MainActivity extends ComponentActivity {
         String status = receipt.archived ? " · Archived" : "";
         content.addView(subtitle((receipt.date.isEmpty() ? "Date missing" : receipt.date) + " · "
                 + (category == null ? "Uncategorized" : category.name) + status));
+        if (!receipt.scanDetails.branch.isEmpty()) content.addView(subtitle(receipt.scanDetails.branch));
         content.addView(chip(scanLabel(receipt)));
-        content.addView(title(money(receipt.total)));
+        content.addView(title(receiptMoney(receipt, receipt.total)));
 
         boolean review = receipt.isAiExtracted() && needsReview(receipt);
         if (review) {
@@ -824,53 +871,134 @@ public class MainActivity extends ComponentActivity {
         content.addView(edit, compactButtonParams());
         edit.setOnClickListener(view -> showEditReceipt(receipt.id));
 
-        if (!receipt.isAiExtracted()) {
-            Button scan = iconButtonText(R.drawable.ic_spark, receipt.isAiUnscanned() ? "Scan missing details" : "Retry scan");
+        if (hasPhoto(receipt)) {
+            Button scan = iconButtonText(R.drawable.ic_spark, receipt.isAiExtracted() ? "Scan again"
+                    : receipt.isAiUnscanned() ? "Scan missing details" : "Retry scan");
             content.addView(scan, compactButtonParams());
             scan.setOnClickListener(view -> scanReceipt(receipt.id, fromArchiveView || receipt.archived));
         }
 
-        Button move = iconButtonText(R.drawable.ic_folder, "Move category");
-        content.addView(move, compactButtonParams());
-        move.setOnClickListener(view -> showMoveReceiptDialog(receipt.id));
+        addReceiptLines(content, receipt, "Items", ReceiptItem.Kind.PRODUCT, ReceiptItem.Kind.RETURN);
+        addReceiptLines(content, receipt, "Adjustments", ReceiptItem.Kind.DEPOSIT,
+                ReceiptItem.Kind.DISCOUNT, ReceiptItem.Kind.ROUNDING, ReceiptItem.Kind.TAX, ReceiptItem.Kind.FEE);
+        addReceiptLines(content, receipt, "Other lines", ReceiptItem.Kind.INFORMATION, ReceiptItem.Kind.PAYMENT);
 
-        Button addAnother = iconButtonText(R.drawable.ic_receipt, "Add another");
-        content.addView(addAnother, compactButtonParams());
-        addAnother.setOnClickListener(view -> showCamera());
-
-        Button archive = iconButtonText(R.drawable.ic_folder, receipt.archived ? "Restore receipt" : "Archive receipt");
-        content.addView(archive, compactButtonParams());
-        archive.setOnClickListener(view -> {
-            boolean archiveReceipt = !receipt.archived;
-            receiptStore.setReceiptArchived(receipt.id, archiveReceipt);
-            toast(archiveReceipt ? "Receipt archived." : "Receipt restored.");
-            if (archiveReceipt) {
-                showReceiptDetail(receipt.id, true);
-            } else {
-                showCategory(receipt.categoryId);
-            }
-        });
-
-        Button delete = iconButtonText(R.drawable.ic_close, "Delete receipt");
-        content.addView(delete, compactButtonParams());
-        delete.setOnClickListener(view -> confirmDeleteReceipt(receipt.id, fromArchiveView || receipt.archived));
-
-        content.addView(label("Items"));
-        LinearLayout itemTable = card();
-        for (ReceiptItem item : receipt.items) {
-            LinearLayout row = row();
-            row.addView(subtitle(item.name), new LinearLayout.LayoutParams(0, wrap(), 1));
-            TextView cost = subtitle(money(item.cost));
-            cost.setGravity(Gravity.END);
-            row.addView(cost, new LinearLayout.LayoutParams(dp(110), wrap()));
-            itemTable.addView(row, matchWrap());
+        if (review) addFieldEvidenceButtons(content, receipt);
+        String suggested = ReceiptCategorizer.suggest(receipt.scanDetails.merchantId, receipt.merchant, receipt.items);
+        if (category != null && "Other".equalsIgnoreCase(category.name) && !"Other".equals(suggested)
+                && (settingsStore.allowSuggestedCategories() || categoryIdForName(suggested) != null)
+                && rememberedCategory(receipt.scanDetails.merchantId, receipt.merchant) == null) {
+            Button move = secondaryButton("Move to " + suggested);
+            content.addView(move, compactButtonParams());
+            move.setOnClickListener(view -> {
+                String id = categoryIdForName(suggested);
+                if (id == null) id = receiptStore.addAiSuggestedCategory(suggested).id;
+                receiptStore.moveReceipt(receipt.id, id);
+                settingsStore.rememberCategory(receipt.scanDetails.merchantId, receipt.merchant, id);
+                showReceiptDetail(receipt.id, fromArchiveView);
+            });
         }
-        content.addView(itemTable, matchWrap());
-
-        content.addView(label("Extracted text"));
+        Button textButton = secondaryButton("Extracted text");
         LinearLayout rawTextCard = card();
         rawTextCard.addView(subtitle(receipt.rawText.isEmpty() ? "No text extracted." : receipt.rawText));
+        rawTextCard.setVisibility(View.GONE);
+        content.addView(textButton, compactButtonParams());
         content.addView(rawTextCard, matchWrap());
+        textButton.setOnClickListener(view -> {
+            boolean expand = rawTextCard.getVisibility() != View.VISIBLE;
+            rawTextCard.setVisibility(expand ? View.VISIBLE : View.GONE);
+            textButton.setText(expand ? "Hide extracted text" : "Extracted text");
+        });
+
+        Button actions = secondaryButton("Receipt actions");
+        content.addView(actions, compactButtonParams());
+        actions.setOnClickListener(view -> {
+            PopupMenu menu = new PopupMenu(this, view);
+            menu.getMenu().add("Move category").setOnMenuItemClickListener(item -> {
+                showMoveReceiptDialog(receipt.id);
+                return true;
+            });
+            menu.getMenu().add("Add another receipt").setOnMenuItemClickListener(item -> {
+                showCamera();
+                return true;
+            });
+            menu.getMenu().add(receipt.archived ? "Restore receipt" : "Archive receipt").setOnMenuItemClickListener(item -> {
+                boolean archive = !receipt.archived;
+                receiptStore.setReceiptArchived(receipt.id, archive);
+                if (archive) showReceiptDetail(receipt.id, true);
+                else showCategory(receipt.categoryId);
+                return true;
+            });
+            menu.getMenu().add("Delete receipt").setOnMenuItemClickListener(item -> {
+                confirmDeleteReceipt(receipt.id, fromArchiveView || receipt.archived);
+                return true;
+            });
+            menu.show();
+        });
+    }
+
+    private void addReceiptLines(LinearLayout content, Receipt receipt, String heading,
+                                 ReceiptItem.Kind... kinds) {
+        List<ReceiptItem.Kind> included = java.util.Arrays.asList(kinds);
+        LinearLayout table = card();
+        for (ReceiptItem item : receipt.items) {
+            if (!included.contains(item.kind)) continue;
+            LinearLayout line = row();
+            LinearLayout description = new LinearLayout(this);
+            description.setOrientation(LinearLayout.VERTICAL);
+            description.addView(subtitle(item.name));
+            String detail = itemDetails(item, receipt);
+            if (!detail.isEmpty()) description.addView(subtitle(detail));
+            if (!item.reviewReason.isEmpty()) description.addView(subtitle(item.reviewReason));
+            line.addView(description, new LinearLayout.LayoutParams(0, wrap(), 1));
+            TextView cost = subtitle(receiptMoney(receipt, item.cost));
+            cost.setGravity(Gravity.END);
+            line.addView(cost, new LinearLayout.LayoutParams(dp(110), wrap()));
+            ScanEvidence source = firstImageEvidence(item);
+            if (source != null) {
+                line.setOnClickListener(view -> showEvidencePhoto(receipt, source));
+                line.setContentDescription(item.name + ", " + receiptMoney(receipt, item.cost) + ", show on receipt");
+                installPressFeedback(line);
+            }
+            table.addView(line, matchWrap());
+        }
+        if (table.getChildCount() > 0) {
+            content.addView(label(heading));
+            content.addView(table, matchWrap());
+        }
+    }
+
+    private String itemDetails(ReceiptItem item, Receipt receipt) {
+        List<String> parts = new ArrayList<>();
+        if (item.kind != ReceiptItem.Kind.PRODUCT) parts.add(kindLabel(item.kind));
+        if (item.quantity != null) {
+            String quantity = item.quantity.stripTrailingZeros().toPlainString();
+            if (!item.quantityUnit.isEmpty()) quantity += " " + item.quantityUnit;
+            if (item.unitPriceMinor != null) quantity += " × " + receiptMoney(receipt, item.unitPriceMinor / 100.0);
+            parts.add(quantity);
+        }
+        if (!item.sku.isEmpty()) parts.add("Article " + item.sku);
+        return android.text.TextUtils.join(" · ", parts);
+    }
+
+    private static ScanEvidence firstImageEvidence(ReceiptItem item) {
+        for (ScanEvidence source : item.evidence) {
+            if (source.polygon() != null) return source;
+        }
+        return null;
+    }
+
+    private void addFieldEvidenceButtons(LinearLayout content, Receipt receipt) {
+        for (ReceiptExtraction.Field field : new ReceiptExtraction.Field[]{MERCHANT, DATE, TOTAL, CURRENCY}) {
+            if (!receipt.scanDetails.issues.containsKey(field)) continue;
+            ScanEvidence source = receipt.scanDetails.evidence.get(field);
+            if (source != null && source.polygon() != null) {
+                String name = field == MERCHANT ? "store" : field == DATE ? "date" : field == TOTAL ? "total" : "currency";
+                Button evidence = secondaryButton("Show " + name + " on receipt");
+                content.addView(evidence, compactButtonParams());
+                evidence.setOnClickListener(view -> showEvidencePhoto(receipt, source));
+            }
+        }
     }
 
     private void confirmDeleteReceipt(String receiptId, boolean fromArchiveView) {
@@ -935,24 +1063,34 @@ public class MainActivity extends ComponentActivity {
         basics.addView(label("Receipt"));
         if (receipt.isAiExtracted() && needsReview(receipt)) {
             basics.addView(subtitle(reviewNote(receipt)));
+            addFieldEvidenceButtons(basics, receipt);
         }
 
         EditText merchant = input("Merchant");
         merchant.setText(receipt.merchant);
         basics.addView(merchant, matchWrap());
+        CheckBox confirmStore = addConfirmation(basics, receipt, MERCHANT, !shouldReplaceText(receipt.merchant), "Store is correct");
 
         EditText date = input("Date (YYYY-MM-DD)");
         date.setInputType(InputType.TYPE_CLASS_DATETIME | InputType.TYPE_DATETIME_VARIATION_DATE);
         date.setText(receipt.date);
         basics.addView(date, matchWrap());
+        CheckBox confirmDate = addConfirmation(basics, receipt, DATE, !receipt.date.isEmpty(), "Date is correct");
 
         EditText total = input("Total");
         total.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED);
         total.setText(receipt.total == null ? "" : formatDecimal(receipt.total));
         basics.addView(total, matchWrap());
+        CheckBox confirmTotal = addConfirmation(basics, receipt, TOTAL, receipt.total != null, "Total is correct");
+        EditText currency = input("Currency (default: " + settingsStore.getCurrencyCode() + ")");
+        currency.setText(receipt.scanDetails.currencyCode);
+        basics.addView(currency, matchWrap());
+        CheckBox confirmCurrency = addConfirmation(basics, receipt, CURRENCY,
+                !receipt.scanDetails.currencyCode.isEmpty(), "Currency is correct");
 
         List<Category> categories = receiptStore.getCategories();
         int[] selectedCategory = {0};
+        boolean[] categoryPicked = {false};
         for (int index = 0; index < categories.size(); index++) {
             if (categories.get(index).id.equals(receipt.categoryId)) {
                 selectedCategory[0] = index;
@@ -960,7 +1098,8 @@ public class MainActivity extends ComponentActivity {
         }
         Button categoryButton = iconButtonText(R.drawable.ic_folder, categoryLabel(categories, selectedCategory[0]));
         basics.addView(categoryButton, compactButtonParams());
-        categoryButton.setOnClickListener(view -> showReceiptCategoryPicker(categories, selectedCategory, categoryButton));
+        categoryButton.setOnClickListener(view -> showReceiptCategoryPicker(categories, selectedCategory,
+                categoryButton, () -> categoryPicked[0] = true));
         content.addView(basics, matchWrap());
 
         LinearLayout itemsCard = card();
@@ -969,24 +1108,13 @@ public class MainActivity extends ComponentActivity {
         itemRows.setOrientation(LinearLayout.VERTICAL);
         List<EditItemRow> editRows = new ArrayList<>();
         for (ReceiptItem item : receipt.items) {
-            addEditableItemRow(itemRows, editRows, item.name, item.cost);
+            addEditableItemRow(itemRows, editRows, item);
         }
         itemsCard.addView(itemRows, matchWrap());
         Button addItem = iconButtonText(R.drawable.ic_add, "Add item");
         itemsCard.addView(addItem, compactButtonParams());
-        addItem.setOnClickListener(view -> addEditableItemRow(itemRows, editRows, "", 0));
+        addItem.setOnClickListener(view -> addEditableItemRow(itemRows, editRows, new ReceiptItem("", 0)));
         content.addView(itemsCard, matchWrap());
-
-        LinearLayout textCard = card();
-        textCard.addView(label("Extracted text"));
-        EditText rawText = input("Raw text");
-        rawText.setSingleLine(false);
-        rawText.setMinLines(5);
-        rawText.setGravity(Gravity.TOP | Gravity.START);
-        rawText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        rawText.setText(receipt.rawText);
-        textCard.addView(rawText, matchWrap());
-        content.addView(textCard, matchWrap());
 
         Button save = primaryButton("Save changes");
         content.addView(save, matchWrap());
@@ -1006,10 +1134,19 @@ public class MainActivity extends ComponentActivity {
                 toast("Total must be a valid number.");
                 return;
             }
+            String enteredCurrency = currency.getText().toString().trim();
+            String currencyValue = ReceiptCurrency.validCode(enteredCurrency);
+            if (!enteredCurrency.isEmpty() && currencyValue.isEmpty()) {
+                currency.setError("Enter a currency code such as SEK or NOK.");
+                return;
+            }
 
             List<ReceiptItem> updatedItems = new ArrayList<>();
+            boolean confirmedItem = false;
+            boolean rowStructureChanged = false;
             for (EditItemRow row : editRows) {
                 if (row.deleted) {
+                    rowStructureChanged |= !row.original.name.isEmpty();
                     continue;
                 }
                 String name = row.name.getText().toString().trim();
@@ -1022,15 +1159,25 @@ public class MainActivity extends ComponentActivity {
                     return;
                 }
                 try {
-                    updatedItems.add(new ReceiptItem(name, parseAmount(costText)));
+                    rowStructureChanged |= row.original.name.isEmpty();
+                    double cost = parseAmount(costText);
+                    BigDecimal quantity = parseQuantity(row.quantity.getText().toString());
+                    Long unitPrice = row.unitPrice.length() == 0 ? null
+                            : Math.round(parseAmount(row.unitPrice.getText().toString()) * 100);
+                    ReceiptItem edited = row.original.edited(name, cost, row.kind, quantity,
+                            quantity == null ? "" : row.quantityUnit.getText().toString().trim(), unitPrice);
+                    boolean confirmed = row.confirmed != null && row.confirmed.isChecked();
+                    confirmedItem |= confirmed;
+                    updatedItems.add(!confirmed && ReceiptRescan.sameItems(Collections.singletonList(edited),
+                            Collections.singletonList(row.original)) ? row.original : edited);
                 } catch (NumberFormatException exception) {
-                    toast("Item costs must be valid numbers.");
+                    toast("Check the amount, quantity, and unit price for " + name + ".");
                     return;
                 }
             }
 
             String categoryId = receipt.categoryId;
-            if (selectedCategory[0] >= 0 && selectedCategory[0] < categories.size()) {
+            if (categoryPicked[0] && selectedCategory[0] >= 0 && selectedCategory[0] < categories.size()) {
                 categoryId = categories.get(selectedCategory[0]).id;
             }
             Receipt updatedReceipt = new Receipt(
@@ -1041,20 +1188,52 @@ public class MainActivity extends ComponentActivity {
                     totalValue,
                     receipt.photoPath,
                     updatedItems,
-                    rawText.getText().toString(),
+                    receipt.rawText,
                     receipt.createdAt,
                     receipt.archived,
                     receipt.aiScanStatus,
                     receipt.aiScannedAt,
                     receipt.aiScanError
             );
+            updatedReceipt.scanDetails = receipt.scanDetails.copy();
+            if (!merchantValue.equals(receipt.merchant)) updatedReceipt.scanDetails.edited(MERCHANT);
+            else if (checked(confirmStore)) updatedReceipt.scanDetails.confirmed(MERCHANT);
+            if (!dateValue.equals(receipt.date) || checked(confirmDate)) updatedReceipt.scanDetails.edited(DATE);
+            if (!Objects.equals(totalValue, receipt.total) || checked(confirmTotal)) updatedReceipt.scanDetails.edited(TOTAL);
+            if (!currencyValue.equals(receipt.scanDetails.currencyCode) || checked(confirmCurrency)) {
+                updatedReceipt.scanDetails.currencyCode = currencyValue;
+                updatedReceipt.scanDetails.edited(CURRENCY);
+            }
+            if (rowStructureChanged || (updatedReceipt.scanDetails.origin(ITEMS) != ReceiptScanDetails.Origin.SCAN
+                    && (confirmedItem || !ReceiptRescan.sameItems(receipt.items, updatedItems)))) {
+                updatedReceipt.scanDetails.edited(ITEMS);
+            } else if (confirmedItem || !ReceiptRescan.sameItems(receipt.items, updatedItems)) {
+                updatedReceipt.scanDetails.issues.remove(ITEMS);
+            }
+            updatedReceipt.itemsNeedReview = !ReceiptRescan.reconciles(updatedReceipt)
+                    || updatedReceipt.scanDetails.issues.containsKey(ITEMS);
+            if (categoryPicked[0]) updatedReceipt.scanDetails.suggestedCategory = false;
             receiptStore.updateReceipt(updatedReceipt);
-            if (!categoryId.equals(receipt.categoryId)) {
-                settingsStore.rememberCategory(merchantValue, categoryId);
+            if (categoryPicked[0]) {
+                settingsStore.rememberCategory(updatedReceipt.scanDetails.merchantId, merchantValue, categoryId);
             }
             toast("Receipt updated.");
             showReceiptDetail(receiptId);
         });
+    }
+
+    private CheckBox addConfirmation(LinearLayout container, Receipt receipt, ReceiptExtraction.Field field,
+                                     boolean present, String text) {
+        if (!present || !receipt.scanDetails.issues.containsKey(field)) return null;
+        CheckBox confirmation = new CheckBox(this);
+        confirmation.setText(text);
+        confirmation.setTextColor(palette.text);
+        container.addView(confirmation, matchWrap());
+        return confirmation;
+    }
+
+    private static boolean checked(CheckBox checkBox) {
+        return checkBox != null && checkBox.isChecked();
     }
 
     private void confirmScanAllUnscanned() {
@@ -1072,111 +1251,228 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void scanAllUnscanned() {
-        List<Receipt> unscannedReceipts = receiptStore.getUnscannedReceipts();
-        showLoading("Reading " + unscannedReceipts.size() + " receipts on this device…");
-        receiptExecutor.execute(() -> {
-            int scanned = 0;
-            int failed = 0;
-            int review = 0;
-            for (Receipt receipt : unscannedReceipts) {
-                try {
-                    Receipt updated = scanSavedReceipt(receipt);
-                    scanned++;
-                    if (needsReview(updated)) {
-                        review++;
-                    }
-                } catch (Exception exception) {
-                    markReceiptScanFailed(receipt, exception);
-                    failed++;
-                }
+        List<Receipt> pending = receiptStore.getUnscannedReceipts();
+        ScanSession session = beginScan(null, null, false, this::showCategories);
+        if (session != null) scanNext(pending, 0, 0, 0, session);
+    }
+
+    private void scanNext(List<Receipt> pending, int index, int failed, int review, ScanSession session) {
+        if (activeScan != session) return;
+        if (index == pending.size()) {
+            if (!finishScan(session)) return;
+            toast("Scan complete: " + (index - failed) + " updated"
+                    + (review > 0 ? ", " + review + " to review" : "")
+                    + (failed > 0 ? ", " + failed + " failed" : "") + ".");
+            showCategories();
+            return;
+        }
+        Receipt receipt = pending.get(index);
+        session.prefix = (index + 1) + " of " + pending.size() + " · ";
+        readSavedReceipt(receipt, session, scan -> {
+            if (receiptStore.getReceipt(receipt.id) != receipt) {
+                scanNext(pending, index + 1, failed + 1, review, session);
+                return;
             }
-            int scannedCount = scanned;
-            int failedCount = failed;
-            int reviewCount = review;
-            afterReceiptWork(() -> {
-                toast("Scan complete: " + scannedCount + " updated"
-                        + (reviewCount > 0 ? ", " + reviewCount + " to review" : "")
-                        + (failedCount > 0 ? ", " + failedCount + " failed" : "") + ".");
-                showCategories();
-            });
+            Receipt updated = applyRescan(receipt, scan, ReceiptRescan.Mode.FILL_MISSING);
+            scanNext(pending, index + 1, failed + (updated == null ? 1 : 0),
+                    review + (updated != null && needsReview(updated) ? 1 : 0), session);
+        }, failure -> {
+            markReceiptScanFailed(receipt, failure);
+            scanNext(pending, index + 1, failed + 1, review, session);
         });
     }
 
     private void scanReceipt(String receiptId, boolean fromArchiveView) {
-        Receipt receipt = receiptStore.getReceipt(receiptId);
-        if (receipt == null) {
-            showCategories();
-            return;
-        }
-        showLoading("Reading receipt on this device…");
+        Receipt saved = receiptStore.getReceipt(receiptId);
+        if (saved == null || !hasPhoto(saved)) return;
+        Runnable back = () -> showReceiptDetail(receiptId, fromArchiveView);
+        ScanSession session = beginScan(receiptId, null, fromArchiveView, back);
+        if (session == null) return;
+        readSavedReceipt(saved, session, scan -> {
+            if (!finishScan(session)) return;
+            if (receiptStore.getReceipt(receiptId) != saved) {
+                back.run();
+                return;
+            }
+            Receipt safe = ReceiptRescan.merge(saved, scan, ReceiptRescan.Mode.IMPROVE, System.currentTimeMillis());
+            Receipt proposal = ReceiptRescan.merge(saved, scan, ReceiptRescan.Mode.ACCEPT_LEGACY, System.currentTimeMillis());
+            String changes = describeChanges(safe, proposal);
+            if (changes.isEmpty()) {
+                applyRescan(saved, scan, ReceiptRescan.Mode.IMPROVE);
+                back.run();
+                return;
+            }
+            back.run();
+            new AlertDialog.Builder(this)
+                    .setTitle("Apply changes from this scan?")
+                    .setMessage(changes)
+                    .setPositiveButton("Apply changes", (dialog, which) -> {
+                        if (receiptStore.getReceipt(receiptId) == saved) {
+                            applyRescan(saved, scan, ReceiptRescan.Mode.ACCEPT_LEGACY);
+                        }
+                        back.run();
+                    })
+                    .setNegativeButton("Keep saved details", (dialog, which) -> {
+                        if (receiptStore.getReceipt(receiptId) == saved) {
+                            applyRescan(saved, scan, ReceiptRescan.Mode.IMPROVE);
+                        }
+                        back.run();
+                    })
+                    .show();
+        }, failure -> {
+            if (!finishScan(session)) return;
+            markReceiptScanFailed(saved, failure);
+            toast("Scan failed: " + failure.getMessage());
+            back.run();
+        });
+    }
+
+    private void readSavedReceipt(Receipt receipt, ScanSession session, Consumer<ReceiptExtraction> success,
+                                  Consumer<Exception> failed) {
         receiptExecutor.execute(() -> {
+            if (session.cancelled) return;
             try {
-                scanSavedReceipt(receipt);
-                afterReceiptWork(() -> {
-                    toast("Receipt scanned.");
-                    showReceiptDetail(receiptId, fromArchiveView);
+                ReceiptExtraction scan = receiptScanner.scan(new File(receipt.photoPath), Locale.getDefault(), session);
+                runOnUiThread(() -> {
+                    if (activeScan == session) success.accept(scan);
                 });
             } catch (Exception exception) {
-                markReceiptScanFailed(receipt, exception);
-                afterReceiptWork(() -> {
-                    toast("Scan failed: " + exception.getMessage());
-                    showReceiptDetail(receiptId, fromArchiveView);
+                runOnUiThread(() -> {
+                    if (activeScan == session) failed.accept(exception);
                 });
             }
         });
     }
 
-    private Receipt scanSavedReceipt(Receipt receipt) throws Exception {
-        ReceiptExtraction extraction = receiptScanner.scan(new File(receipt.photoPath), Locale.getDefault());
-        String merchant = shouldReplaceText(receipt.merchant) ? extraction.merchant : receipt.merchant;
-        String date = receipt.date.isEmpty() ? extraction.date : receipt.date;
-        Double total = receipt.total == null ? extraction.total : receipt.total;
-        boolean fillItems = receipt.items.isEmpty();
-        List<ReceiptItem> items = fillItems ? extraction.items : receipt.items;
-        String rawText = receipt.rawText.isEmpty() ? extraction.rawText : receipt.rawText;
-        Category category = receiptStore.getCategory(receipt.categoryId);
-        String categoryId = category == null || "Other".equalsIgnoreCase(category.name)
-                ? resolveCategoryId(merchant, items) : category.id;
+    private Receipt applyRescan(Receipt receipt, ReceiptExtraction scan, ReceiptRescan.Mode mode) {
+        Receipt updated = ReceiptRescan.merge(receipt, scan, mode, System.currentTimeMillis());
+        if (updated.scanDetails.suggestedCategory || receiptStore.getCategory(updated.categoryId) == null) {
+            updated.categoryId = resolveCategoryId(updated.scanDetails.merchantId, updated.merchant, updated.items);
+            updated.scanDetails.suggestedCategory = rememberedCategory(updated.scanDetails.merchantId, updated.merchant) == null;
+        }
+        try {
+            receiptStore.replaceScannedReceipt(receipt, updated);
+            return updated;
+        } catch (java.io.IOException failure) {
+            toast("Could not save the new scan.");
+            return null;
+        }
+    }
 
-        Receipt updated = new Receipt(
-                receipt.id,
-                categoryId,
-                merchant,
-                date,
-                total,
-                receipt.photoPath,
-                new ArrayList<>(items),
-                rawText,
-                receipt.createdAt,
-                receipt.archived,
-                Receipt.AI_SCAN_EXTRACTED,
-                System.currentTimeMillis(),
-                ""
-        );
-        updated.itemsNeedReview = fillItems
-                ? extraction.itemsNeedReview || (receipt.total != null && extraction.total != null
-                        && Math.abs(receipt.total - extraction.total) > 0.005)
-                : receipt.itemsNeedReview;
-        receiptStore.updateReceipt(updated);
-        return updated;
+    private String describeChanges(Receipt saved, Receipt proposed) {
+        List<String> changes = new ArrayList<>();
+        if (!saved.merchant.equals(proposed.merchant)) changes.add("Store: " + saved.merchant + " → " + proposed.merchant);
+        if (!saved.date.equals(proposed.date)) changes.add("Date: " + saved.date + " → " + proposed.date);
+        if (!Objects.equals(saved.total, proposed.total)) changes.add("Total: "
+                + money(saved.total, currencyFor(saved)) + " → " + money(proposed.total, currencyFor(proposed)));
+        if (!currencyFor(saved).equals(currencyFor(proposed))) {
+            changes.add("Currency: " + currencyFor(saved) + " → " + currencyFor(proposed));
+        }
+        if (!ReceiptRescan.sameItems(saved.items, proposed.items)) {
+            changes.add("Item details: " + saved.items.size() + " saved lines → " + proposed.items.size() + " scanned lines");
+            for (int i = 0; i < Math.min(5, proposed.items.size()); i++) {
+                ReceiptItem item = proposed.items.get(i);
+                changes.add(item.name + " · " + money(item.cost, currencyFor(proposed)));
+            }
+            if (proposed.items.size() > 5) changes.add("…");
+        }
+        return android.text.TextUtils.join("\n", changes);
     }
 
     private void markReceiptScanFailed(Receipt receipt, Exception exception) {
+        if (receipt.isAiExtracted() || receiptStore.getReceipt(receipt.id) != receipt) return;
         receipt.aiScanStatus = Receipt.AI_SCAN_FAILED;
         receipt.aiScanError = exception.getMessage();
         receiptStore.updateReceipt(receipt);
     }
 
+    private static boolean hasPhoto(Receipt receipt) {
+        return receipt.photoPath != null && new File(receipt.photoPath).isFile();
+    }
+
+    private ScanSession beginScan(String receiptId, String capturePath, boolean archived, Runnable back) {
+        if (activeScan != null) return null;
+        LinearLayout loading = new LinearLayout(this);
+        loading.setOrientation(LinearLayout.VERTICAL);
+        loading.setGravity(Gravity.CENTER);
+        loading.setBackgroundColor(palette.surface);
+        loading.setPadding(dp(24), dp(24), dp(24), dp(24));
+        TextView status = subtitle("Preparing receipt…");
+        status.setGravity(Gravity.CENTER);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ScanSession session = new ScanSession(receiptId, capturePath, archived, status);
+        activeScan = session;
+        Runnable cancelScan = () -> {
+            session.cancelled = true;
+            if (activeScan == session) {
+                activeScan = null;
+                back.run();
+            }
+        };
+        currentBackAction = cancelScan;
+        loading.addView(new ProgressBar(this));
+        loading.addView(status, matchWrap());
+        Button cancel = secondaryButton("Cancel scan");
+        cancel.setOnClickListener(view -> cancelScan.run());
+        loading.addView(cancel, compactButtonParams());
+        transitionRootView(loading, palette.surface);
+        return session;
+    }
+
+    private boolean finishScan(ScanSession session) {
+        if (activeScan != session || session.cancelled || isFinishing() || isDestroyed()) return false;
+        activeScan = null;
+        return true;
+    }
+
+    private final class ScanSession implements LocalReceiptScanner.Control {
+        final String receiptId;
+        final String capturePath;
+        final boolean archived;
+        final TextView status;
+        volatile boolean cancelled;
+        volatile String prefix = "";
+
+        ScanSession(String receiptId, String capturePath, boolean archived, TextView status) {
+            this.receiptId = receiptId;
+            this.capturePath = capturePath;
+            this.archived = archived;
+            this.status = status;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        @Override
+        public void onProgress(LocalReceiptScanner.Stage stage) {
+            String message = switch (stage) {
+                case PREPARING -> "Preparing receipt…";
+                case READING -> "Reading receipt…";
+                case CHECKING -> "Checking receipt details…";
+                case RECOVERING -> "Rereading unclear text…";
+            };
+            String display = prefix + message;
+            runOnUiThread(() -> {
+                if (activeScan == this && !cancelled) status.setText(display);
+            });
+        }
+    }
+
     private boolean shouldReplaceText(String value) {
-        String clean = value == null ? "" : value.trim();
-        return clean.isEmpty()
-                || "Receipt".equalsIgnoreCase(clean)
-                || "Unknown merchant".equalsIgnoreCase(clean);
+        return ReceiptRescan.isMissingMerchant(value);
     }
 
     private boolean needsReview(Receipt receipt) {
         return shouldReplaceText(receipt.merchant) || receipt.date.isEmpty()
-                || receipt.total == null || receipt.itemsNeedReview;
+                || receipt.total == null || receipt.itemsNeedReview || !receipt.scanDetails.issues.isEmpty()
+                || hasItemReview(receipt);
+    }
+
+    private static boolean hasItemReview(Receipt receipt) {
+        for (ReceiptItem item : receipt.items) if (!item.reviewReason.isEmpty()) return true;
+        return false;
     }
 
     private String reviewNote(Receipt receipt) {
@@ -1185,10 +1481,29 @@ public class MainActivity extends ComponentActivity {
         if (receipt.date.isEmpty()) missing.add("date");
         if (receipt.total == null) missing.add("total");
         String note = missing.isEmpty() ? "" : "Could not confirm: " + android.text.TextUtils.join(", ", missing) + ".";
-        if (receipt.itemsNeedReview) {
-            note += (note.isEmpty() ? "" : " ") + "Check the items and prices against the photo.";
+        List<String> issues = new ArrayList<>();
+        if (!note.isEmpty()) issues.add(note);
+        for (Map.Entry<ReceiptExtraction.Field, String> issue : receipt.scanDetails.issues.entrySet()) {
+            if ((issue.getKey() == MERCHANT && shouldReplaceText(receipt.merchant))
+                    || (issue.getKey() == DATE && receipt.date.isEmpty())
+                    || (issue.getKey() == TOTAL && receipt.total == null)) continue;
+            if (issue.getKey() == ITEMS && receipt.total != null && receipt.itemsNeedReview
+                    && issue.getValue().equals(ReceiptParser.LINE_SUM_MISMATCH)) {
+                Long sum = ReceiptRescan.chargedSum(receipt.items);
+                if (sum != null && sum != Math.round(receipt.total * 100)) {
+                    issues.add("Items add up to " + receiptMoney(receipt, sum / 100.0)
+                            + "; receipt total is " + receiptMoney(receipt, receipt.total) + ".");
+                    continue;
+                }
+            }
+            issues.add(issue.getValue());
         }
-        return note;
+        if (receipt.itemsNeedReview && !receipt.scanDetails.issues.containsKey(ITEMS)) {
+            issues.add("Check the items and prices against the photo.");
+        } else if (hasItemReview(receipt) && !receipt.scanDetails.issues.containsKey(ITEMS)) {
+            issues.add("Check the marked lines.");
+        }
+        return android.text.TextUtils.join("\n", issues);
     }
 
     private String scanLabel(Receipt receipt) {
@@ -1201,34 +1516,96 @@ public class MainActivity extends ComponentActivity {
         return "Manual receipt";
     }
 
-    private void addEditableItemRow(LinearLayout container, List<EditItemRow> editRows, String nameValue, double costValue) {
+    private void addEditableItemRow(LinearLayout container, List<EditItemRow> editRows, ReceiptItem original) {
         LinearLayout itemRow = new LinearLayout(this);
         itemRow.setOrientation(LinearLayout.VERTICAL);
         itemRow.setPadding(0, dp(6), 0, dp(10));
 
         EditText name = input("Item name");
-        name.setText(nameValue);
+        name.setText(original.name);
         itemRow.addView(name, matchWrap());
 
         LinearLayout costRow = row();
-        EditText cost = input("Cost");
+        EditText cost = input("Line amount");
         cost.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED);
-        cost.setText(formatDecimal(costValue));
+        if (!original.name.isEmpty()) cost.setText(formatDecimal(original.cost));
         costRow.addView(cost, new LinearLayout.LayoutParams(0, dp(52), 1));
 
         ImageButton delete = toolbarIconButton(R.drawable.ic_close);
+        delete.setContentDescription("Remove item");
         LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(dp(52), dp(52));
         deleteParams.leftMargin = dp(8);
         costRow.addView(delete, deleteParams);
         itemRow.addView(costRow, matchWrap());
 
-        EditItemRow editRow = new EditItemRow(name, cost);
+        LinearLayout details = new LinearLayout(this);
+        details.setOrientation(LinearLayout.VERTICAL);
+        EditText quantity = input("Quantity");
+        quantity.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        if (original.quantity != null) quantity.setText(original.quantity.toPlainString());
+        EditText unit = input("Quantity unit");
+        unit.setText(original.quantityUnit);
+        EditText unitPrice = input("Unit price");
+        unitPrice.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        if (original.unitPriceMinor != null) unitPrice.setText(formatDecimal(original.unitPriceMinor / 100.0));
+        EditItemRow editRow = new EditItemRow(original, name, cost, quantity, unit, unitPrice);
+        if (!original.reviewReason.isEmpty()) {
+            itemRow.addView(subtitle(original.reviewReason));
+            editRow.confirmed = new CheckBox(this);
+            editRow.confirmed.setText("Line is correct");
+            editRow.confirmed.setTextColor(palette.text);
+            itemRow.addView(editRow.confirmed, matchWrap());
+        }
+        Button toggle = secondaryButton(kindLabel(original.kind) + " details");
+        itemRow.addView(toggle, compactButtonParams());
+        details.setVisibility(View.GONE);
+        toggle.setOnClickListener(view -> details.setVisibility(details.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+        Button type = secondaryButton(kindLabel(original.kind));
+        type.setOnClickListener(view -> {
+            ReceiptItem.Kind[] kinds = ReceiptItem.Kind.values();
+            String[] names = new String[kinds.length];
+            for (int i = 0; i < kinds.length; i++) names[i] = kindLabel(kinds[i]);
+            new AlertDialog.Builder(this).setTitle("Line type").setItems(names, (dialog, which) -> {
+                editRow.kind = kinds[which];
+                type.setText(names[which]);
+                toggle.setText(names[which] + " details");
+            }).show();
+        });
+        details.addView(type, compactButtonParams());
+        details.addView(quantity, matchWrap());
+        details.addView(unit, matchWrap());
+        details.addView(unitPrice, matchWrap());
+        itemRow.addView(details, matchWrap());
         editRows.add(editRow);
         delete.setOnClickListener(view -> {
             editRow.deleted = true;
             container.removeView(itemRow);
         });
         container.addView(itemRow, matchWrap());
+    }
+
+    private static String kindLabel(ReceiptItem.Kind kind) {
+        return switch (kind) {
+            case PRODUCT -> "Product";
+            case RETURN -> "Return";
+            case DEPOSIT -> "Deposit";
+            case DISCOUNT -> "Discount";
+            case ROUNDING -> "Rounding";
+            case TAX -> "Tax";
+            case FEE -> "Fee";
+            case PAYMENT -> "Payment";
+            case INFORMATION -> "Information";
+        };
+    }
+
+    private static BigDecimal parseQuantity(String input) {
+        String normalized = input.trim().replace(',', '.');
+        if (normalized.isEmpty()) return null;
+        BigDecimal value = new BigDecimal(normalized);
+        if (value.precision() > 12 || Math.abs((long) value.scale()) > 6) {
+            throw new NumberFormatException("Quantity out of range");
+        }
+        return value;
     }
 
     private String categoryLabel(List<Category> categories, int selectedIndex) {
@@ -1239,7 +1616,8 @@ public class MainActivity extends ComponentActivity {
         return "Choose category";
     }
 
-    private void showReceiptCategoryPicker(List<Category> categories, int[] selectedIndex, Button categoryButton) {
+    private void showReceiptCategoryPicker(List<Category> categories, int[] selectedIndex, Button categoryButton,
+                                           Runnable picked) {
         String[] names = new String[categories.size()];
         for (int index = 0; index < categories.size(); index++) {
             names[index] = categories.get(index).icon + " " + categories.get(index).name;
@@ -1248,6 +1626,7 @@ public class MainActivity extends ComponentActivity {
                 .setTitle("Category")
                 .setItems(names, (dialog, which) -> {
                     selectedIndex[0] = which;
+                    picked.run();
                     categoryButton.setText(categoryLabel(categories, selectedIndex[0]));
                     dialog.dismiss();
                 })
@@ -1257,9 +1636,9 @@ public class MainActivity extends ComponentActivity {
     private void addMonthlySummaryDashboard(LinearLayout content) {
         String currentMonth = monthKey(0);
         String previousMonth = monthKey(-1);
-        double currentTotal = totalForMonth(currentMonth);
-        double previousTotal = totalForMonth(previousMonth);
-        double difference = currentTotal - previousTotal;
+        List<Receipt> monthReceipts = receiptsForMonth(currentMonth);
+        Map<String, Double> currentTotals = spendingByCurrency(monthReceipts, DateFilter.all());
+        Map<String, Double> previousTotals = spendingByCurrency(receiptsForMonth(previousMonth), DateFilter.all());
 
         LinearLayout summary = card();
         LinearLayout header = row();
@@ -1293,18 +1672,21 @@ public class MainActivity extends ComponentActivity {
 
         LinearLayout totals = row();
         totals.setGravity(Gravity.CENTER_VERTICAL);
-        totals.addView(summaryMetric("This month", money(currentTotal)), new LinearLayout.LayoutParams(0, wrap(), 1));
+        totals.addView(summaryMetric("This month", formatTotals(currentTotals)), new LinearLayout.LayoutParams(0, wrap(), 1));
         LinearLayout.LayoutParams previousParams = new LinearLayout.LayoutParams(0, wrap(), 1);
         previousParams.leftMargin = dp(10);
-        totals.addView(summaryMetric("Last month", money(previousTotal)), previousParams);
+        totals.addView(summaryMetric("Last month", formatTotals(previousTotals)), previousParams);
         details.addView(totals, matchWrap());
 
-        String differenceText = difference >= 0 ? "+" + money(difference) : money(difference);
-        TextView change = chip("Difference: " + differenceText);
-        change.setTextColor(difference > 0 ? palette.accent : palette.muted);
-        details.addView(change);
-
-        List<Receipt> monthReceipts = receiptsForMonth(currentMonth);
+        java.util.Set<String> codes = new java.util.TreeSet<>(currentTotals.keySet());
+        codes.addAll(previousTotals.keySet());
+        for (String code : codes) {
+            double difference = currentTotals.getOrDefault(code, 0.0) - previousTotals.getOrDefault(code, 0.0);
+            String differenceText = (difference >= 0 ? "+" : "") + money(difference, code);
+            TextView change = chip("Difference: " + differenceText);
+            change.setTextColor(difference > 0 ? palette.accent : palette.muted);
+            details.addView(change);
+        }
         List<Receipt> comparisonReceipts = monthReceipts.isEmpty() ? receiptStore.getReceipts() : monthReceipts;
         boolean usingAllTimeFallback = monthReceipts.isEmpty() && !comparisonReceipts.isEmpty();
 
@@ -1432,28 +1814,30 @@ public class MainActivity extends ComponentActivity {
             return;
         }
 
-        Map<String, Double> totals = new HashMap<>();
+        Map<String, Map<String, Double>> totals = new java.util.TreeMap<>();
         for (Receipt receipt : receipts) {
-            double current = totals.containsKey(receipt.categoryId) ? totals.get(receipt.categoryId) : 0;
-            totals.put(receipt.categoryId, current + receipt.totalForSummaries());
+            if (hasSummaryAmount(receipt)) totals.computeIfAbsent(currencyFor(receipt), code -> new HashMap<>())
+                    .merge(receipt.categoryId, receipt.totalForSummaries(), Double::sum);
         }
-
-        List<Map.Entry<String, Double>> ranked = new ArrayList<>(totals.entrySet());
-        Collections.sort(ranked, (left, right) -> Double.compare(right.getValue(), left.getValue()));
-        double max = ranked.isEmpty() ? 0 : ranked.get(0).getValue();
-        int shown = Math.min(3, ranked.size());
-        for (int index = 0; index < shown; index++) {
-            Map.Entry<String, Double> entry = ranked.get(index);
-            Category category = receiptStore.getCategory(entry.getKey());
-            String name = category == null ? "Uncategorized" : category.icon + " " + category.name;
-            summary.addView(categorySpendRow(name, entry.getValue(), max), matchWrap());
+        if (totals.isEmpty()) summary.addView(subtitle("No category spending yet."));
+        for (Map.Entry<String, Map<String, Double>> group : totals.entrySet()) {
+            if (totals.size() > 1) summary.addView(subtitle(group.getKey()));
+            List<Map.Entry<String, Double>> ranked = new ArrayList<>(group.getValue().entrySet());
+            ranked.sort((left, right) -> Double.compare(right.getValue(), left.getValue()));
+            double max = ranked.get(0).getValue();
+            for (int index = 0; index < Math.min(3, ranked.size()); index++) {
+                Map.Entry<String, Double> entry = ranked.get(index);
+                Category category = receiptStore.getCategory(entry.getKey());
+                String name = category == null ? "Uncategorized" : category.icon + " " + category.name;
+                summary.addView(categorySpendRow(name, entry.getValue(), max, group.getKey()), matchWrap());
+            }
         }
         if (usingAllTimeFallback) {
             summary.addView(subtitle("No receipts this month yet, so this uses all-time category totals."));
         }
     }
 
-    private LinearLayout categorySpendRow(String name, double total, double max) {
+    private LinearLayout categorySpendRow(String name, double total, double max, String code) {
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
         container.setPadding(0, dp(4), 0, dp(6));
@@ -1463,7 +1847,7 @@ public class MainActivity extends ComponentActivity {
         TextView nameView = subtitle(name);
         nameView.setTextColor(palette.text);
         header.addView(nameView, new LinearLayout.LayoutParams(0, wrap(), 1));
-        TextView totalView = subtitle(money(total));
+        TextView totalView = subtitle(money(total, code));
         totalView.setGravity(Gravity.END);
         header.addView(totalView, new LinearLayout.LayoutParams(dp(116), wrap()));
         container.addView(header, matchWrap());
@@ -1484,25 +1868,28 @@ public class MainActivity extends ComponentActivity {
 
     private void addBiggestPurchases(LinearLayout summary, List<Receipt> receipts, boolean usingAllTimeFallback) {
         summary.addView(label("Biggest purchases"));
-        List<Receipt> ranked = new ArrayList<>();
+        Map<String, List<Receipt>> groups = new java.util.TreeMap<>();
         for (Receipt receipt : receipts) {
-            if (receipt.total != null) {
-                ranked.add(receipt);
+            if (hasSummaryAmount(receipt)) {
+                groups.computeIfAbsent(currencyFor(receipt), code -> new ArrayList<>()).add(receipt);
             }
         }
-        if (ranked.isEmpty()) {
+        if (groups.isEmpty()) {
             summary.addView(subtitle("No purchases to rank yet."));
             return;
         }
 
-        Collections.sort(ranked, (left, right) -> Double.compare(right.total, left.total));
-        int shown = Math.min(3, ranked.size());
-        for (int index = 0; index < shown; index++) {
-            Receipt receipt = ranked.get(index);
-            LinearLayout entry = compactReceiptEntry(receipt);
-            entry.setOnClickListener(view -> showReceiptDetail(receipt.id));
-            summary.addView(entry);
-            animateListItem(entry, index);
+        for (Map.Entry<String, List<Receipt>> group : groups.entrySet()) {
+            if (groups.size() > 1) summary.addView(subtitle(group.getKey()));
+            List<Receipt> ranked = group.getValue();
+            ranked.sort((left, right) -> Double.compare(right.total, left.total));
+            for (int index = 0; index < Math.min(3, ranked.size()); index++) {
+                Receipt receipt = ranked.get(index);
+                LinearLayout entry = compactReceiptEntry(receipt);
+                entry.setOnClickListener(view -> showReceiptDetail(receipt.id));
+                summary.addView(entry);
+                animateListItem(entry, index);
+            }
         }
         if (usingAllTimeFallback) {
             summary.addView(subtitle("No receipts this month yet, so this shows your biggest saved purchases."));
@@ -1549,7 +1936,7 @@ public class MainActivity extends ComponentActivity {
         copy.addView(meta);
         entry.addView(copy, new LinearLayout.LayoutParams(0, wrap(), 1));
 
-        TextView total = title(money(receipt.total));
+        TextView total = title(receiptMoney(receipt, receipt.total));
         total.setGravity(Gravity.END);
         total.setTextSize(17);
         entry.addView(total, new LinearLayout.LayoutParams(dp(116), wrap()));
@@ -1564,16 +1951,6 @@ public class MainActivity extends ComponentActivity {
             }
         }
         return matches;
-    }
-
-    private double totalForMonth(String yyyyMm) {
-        double total = 0;
-        for (Receipt receipt : receiptStore.getReceipts()) {
-            if (dateMatchesMonth(receipt.date, yyyyMm)) {
-                total += receipt.totalForSummaries();
-            }
-        }
-        return total;
     }
 
     private boolean dateMatchesMonth(String date, String yyyyMm) {
@@ -1611,7 +1988,7 @@ public class MainActivity extends ComponentActivity {
         dateParams.leftMargin = dp(14);
         entry.addView(date, dateParams);
 
-        TextView total = title(money(receipt.total));
+        TextView total = title(receiptMoney(receipt, receipt.total));
         total.setGravity(Gravity.END);
         total.setTextSize(18);
         entry.addView(total, new LinearLayout.LayoutParams(dp(120), wrap()));
@@ -1659,7 +2036,7 @@ public class MainActivity extends ComponentActivity {
     private boolean receiptMatchesSearch(Receipt receipt, String normalizedQuery) {
         if (matchesSearch(receipt.merchant, normalizedQuery)
                 || matchesSearch(receipt.date, normalizedQuery)
-                || (receipt.total != null && matchesSearch(totalSearchText(receipt.total), normalizedQuery))) {
+                || (receipt.total != null && matchesSearch(totalSearchText(receipt), normalizedQuery))) {
             return true;
         }
 
@@ -1680,9 +2057,10 @@ public class MainActivity extends ComponentActivity {
         return normalizeSearch(value).contains(normalizedQuery);
     }
 
-    private String totalSearchText(double total) {
-        String plain = String.format(Locale.US, "%.2f", total);
-        return plain + " " + plain.replace('.', ',') + " " + money(total);
+    private String totalSearchText(Receipt receipt) {
+        String plain = String.format(Locale.US, "%.2f", receipt.total);
+        String currency = currencyFor(receipt);
+        return plain + " " + plain.replace('.', ',') + " " + currency + " " + money(receipt.total, currency);
     }
 
     private void showFilterDialog() {
@@ -1808,7 +2186,7 @@ public class MainActivity extends ComponentActivity {
                 .setItems(names, (dialog, which) -> {
                     String newCategoryId = categories.get(which).id;
                     receiptStore.moveReceipt(receiptId, newCategoryId);
-                    settingsStore.rememberCategory(receipt.merchant, newCategoryId);
+                    settingsStore.rememberCategory(receipt.scanDetails.merchantId, receipt.merchant, newCategoryId);
                     if (!originalCategoryId.equals(newCategoryId)
                             && receiptStore.deleteEmptyAiSuggestedCategory(originalCategoryId)) {
                         toast("Removed empty suggested category.");
@@ -1824,11 +2202,7 @@ public class MainActivity extends ComponentActivity {
             return;
         }
 
-        fullscreenReceiptId = receiptId;
-        currentBackAction = () -> {
-            fullscreenReceiptId = null;
-            showReceiptDetail(receiptId);
-        };
+        currentBackAction = () -> showReceiptDetail(receiptId);
         FrameLayout photoRoot = new FrameLayout(this);
         photoRoot.setBackgroundColor(Color.BLACK);
         transitionRootView(photoRoot, Color.BLACK);
@@ -1841,10 +2215,53 @@ public class MainActivity extends ComponentActivity {
         ImageButton close = floatingIconButton(R.drawable.ic_close);
         FrameLayout.LayoutParams closeParams = cornerButtonParams(Gravity.TOP | Gravity.END);
         photoRoot.addView(close, closeParams);
-        close.setOnClickListener(view -> {
-            fullscreenReceiptId = null;
-            showReceiptDetail(receiptId);
+        close.setOnClickListener(view -> showReceiptDetail(receiptId));
+    }
+
+    private void showEvidencePhoto(Receipt receipt, ScanEvidence source) {
+        float[] points = source.polygon();
+        if (points == null || !hasPhoto(receipt)) return;
+        ImageView image = new ImageView(this);
+        image.setForeground(new Drawable() {
+            private final Paint outline = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path highlight = new Path();
+            private final float[] mapped = new float[points.length];
+
+            @Override
+            public void draw(@NonNull Canvas canvas) {
+                Drawable drawable = image.getDrawable();
+                if (drawable == null) return;
+                for (int i = 0; i < mapped.length; i += 2) {
+                    mapped[i] = points[i] * drawable.getIntrinsicWidth();
+                    mapped[i + 1] = points[i + 1] * drawable.getIntrinsicHeight();
+                }
+                image.getImageMatrix().mapPoints(mapped);
+                highlight.reset();
+                highlight.moveTo(mapped[0], mapped[1]);
+                for (int i = 2; i < mapped.length; i += 2) highlight.lineTo(mapped[i], mapped[i + 1]);
+                highlight.close();
+                outline.setStyle(Paint.Style.FILL);
+                outline.setColor(0x33FFD740);
+                canvas.drawPath(highlight, outline);
+                outline.setStyle(Paint.Style.STROKE);
+                outline.setColor(0xFFFFD740);
+                outline.setStrokeWidth(dp(2));
+                canvas.drawPath(highlight, outline);
+            }
+
+            @Override public void setAlpha(int alpha) {}
+            @Override public void setColorFilter(ColorFilter filter) {}
+            @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
         });
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        image.setContentDescription("Highlighted area on the receipt photo");
+        panel.addView(image, new LinearLayout.LayoutParams(match(), dp(360)));
+        if (!source.text.isEmpty()) panel.addView(subtitle(source.text), matchWrap());
+        new AlertDialog.Builder(this).setTitle("Receipt detail").setView(panel)
+                .setPositiveButton("Close", null).show();
+        loadPhoto(image, new File(receipt.photoPath), 420, 520, ImageView.ScaleType.MATRIX);
+        installZoomablePhoto(image);
     }
 
     private void loadPhoto(ImageView imageView, File photoFile, int fallbackWidthDp, int fallbackHeightDp, ImageView.ScaleType scaleType) {
@@ -2091,20 +2508,13 @@ public class MainActivity extends ComponentActivity {
     private Bitmap rotatePhotoIfNeeded(File photoFile, Bitmap bitmap) {
         try {
             ExifInterface exif = new ExifInterface(photoFile.getAbsolutePath());
-            int orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
-            int degrees = 0;
-            if (orientation == ExifInterface.ORIENTATION_ROTATE_90) {
-                degrees = 90;
-            } else if (orientation == ExifInterface.ORIENTATION_ROTATE_180) {
-                degrees = 180;
-            } else if (orientation == ExifInterface.ORIENTATION_ROTATE_270) {
-                degrees = 270;
-            }
-            if (degrees == 0) {
+            int degrees = exif.getRotationDegrees();
+            if (degrees == 0 && !exif.isFlipped()) {
                 return bitmap;
             }
 
             Matrix matrix = new Matrix();
+            if (exif.isFlipped()) matrix.setScale(-1, 1);
             matrix.postRotate(degrees);
             Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
             if (rotated != bitmap) {
@@ -2132,7 +2542,6 @@ public class MainActivity extends ComponentActivity {
 
     private ScrollView page(String titleText, Runnable backAction) {
         currentBackAction = backAction;
-        fullscreenReceiptId = null;
         ScrollView scrollView = new ScrollView(this);
         scrollView.setBackgroundColor(palette.surface);
         LinearLayout content = new LinearLayout(this);
@@ -2206,7 +2615,7 @@ public class MainActivity extends ComponentActivity {
         copyParams.leftMargin = dp(14);
         TextView name = title(category.name);
         name.setTextSize(19);
-        TextView total = subtitle(money(receiptStore.totalForCategory(category.id, activeFilter)));
+        TextView total = subtitle(formatTotals(spendingByCurrency(receiptStore.getReceiptsForCategory(category.id), activeFilter)));
         total.setText("Total spent: " + total.getText());
         copy.addView(name);
         copy.addView(total);
@@ -2384,13 +2793,52 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    private String money(Double amount) {
+    private String currencyFor(Receipt receipt) {
+        return ReceiptCurrency.effective(receipt.scanDetails.currencyCode, settingsStore.getCurrencyCode());
+    }
+
+    private Map<String, Double> spendingByCurrency(List<Receipt> receipts, DateFilter filter) {
+        Map<String, Double> result = new java.util.TreeMap<>();
+        for (Receipt receipt : receipts) {
+            if (hasSummaryAmount(receipt) && filter.matches(receipt.date)) {
+                result.merge(currencyFor(receipt), receipt.totalForSummaries(), Double::sum);
+            }
+        }
+        return result;
+    }
+
+    private String formatTotals(Map<String, Double> amounts) {
+        if (amounts.isEmpty()) return money(0.0, settingsStore.getCurrencyCode());
+        List<String> formatted = new ArrayList<>();
+        for (Map.Entry<String, Double> amount : amounts.entrySet()) {
+            formatted.add(money(amount.getValue(), amount.getKey()));
+        }
+        return android.text.TextUtils.join(" · ", formatted);
+    }
+
+    private static boolean hasSummaryAmount(Receipt receipt) {
+        return receipt.total != null && !receipt.scanDetails.issues.containsKey(CURRENCY);
+    }
+
+    private String receiptMoney(Receipt receipt, Double amount) {
+        if (amount != null && receipt.scanDetails.issues.containsKey(CURRENCY)) {
+            return String.format(Locale.getDefault(), "%.2f", amount);
+        }
+        return money(amount, currencyFor(receipt));
+    }
+
+    private String money(Double amount, String code) {
         if (amount == null) {
             return "Total missing";
         }
         NumberFormat format = NumberFormat.getCurrencyInstance(Locale.getDefault());
         try {
-            format.setCurrency(Currency.getInstance(settingsStore.getCurrencyCode()));
+            Currency currency = Currency.getInstance(code);
+            format.setCurrency(currency);
+            if (currency.getDefaultFractionDigits() >= 0) {
+                format.setMinimumFractionDigits(currency.getDefaultFractionDigits());
+                format.setMaximumFractionDigits(currency.getDefaultFractionDigits());
+            }
         } catch (IllegalArgumentException ignored) {
         }
         return format.format(amount);
@@ -2405,11 +2853,12 @@ public class MainActivity extends ComponentActivity {
 
     private double parseAmount(String value) {
         String normalized = value == null ? "" : value.trim().replace(',', '.');
-        double amount = Double.parseDouble(normalized);
-        if (Double.isNaN(amount) || Double.isInfinite(amount)) {
-            throw new NumberFormatException("Amount must be finite");
+        BigDecimal amount = new BigDecimal(normalized);
+        if (amount.abs().compareTo(BigDecimal.valueOf(999_999_999_999L)) > 0
+                || amount.stripTrailingZeros().scale() > 2) {
+            throw new NumberFormatException("Use an amount with at most two decimal places");
         }
-        return amount;
+        return amount.doubleValue();
     }
 
     private static String normalizeSearch(String value) {
@@ -2502,6 +2951,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void transitionRootView(View view, int backgroundColor) {
+        pageBackCallback.setEnabled(currentBackAction != null);
         root.setBackgroundColor(backgroundColor);
         List<View> oldViews = new ArrayList<>();
         for (int index = 0; index < root.getChildCount(); index++) {
@@ -2713,13 +3163,25 @@ public class MainActivity extends ComponentActivity {
     }
 
     private static class EditItemRow {
+        final ReceiptItem original;
         final EditText name;
         final EditText cost;
+        final EditText quantity;
+        final EditText quantityUnit;
+        final EditText unitPrice;
+        ReceiptItem.Kind kind;
+        CheckBox confirmed;
         boolean deleted;
 
-        EditItemRow(EditText name, EditText cost) {
+        EditItemRow(ReceiptItem original, EditText name, EditText cost, EditText quantity,
+                    EditText quantityUnit, EditText unitPrice) {
+            this.original = original;
             this.name = name;
             this.cost = cost;
+            this.quantity = quantity;
+            this.quantityUnit = quantityUnit;
+            this.unitPrice = unitPrice;
+            this.kind = original.kind;
         }
     }
 }

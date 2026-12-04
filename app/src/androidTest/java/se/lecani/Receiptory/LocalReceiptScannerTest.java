@@ -25,8 +25,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -61,6 +63,54 @@ public class LocalReceiptScannerTest {
             assertEquals(21.90, receipt.items.get(0).cost, 0.001);
             assertEquals(34.10, receipt.items.get(1).cost, 0.001);
             assertFalse(receipt.rawText, receipt.itemsNeedReview);
+            float[] datePolygon = receipt.evidence.get(ReceiptExtraction.Field.DATE).polygon();
+            assertNotNull(datePolygon);
+            // The date is near the top of the upright photo, even though the file is sideways.
+            assertTrue(datePolygon[1] > 0.12f && datePolygon[1] < 0.34f);
+        } finally {
+            photo.delete();
+        }
+    }
+
+    @Test
+    public void cancelledScanStopsBeforeRecoveryAndLeavesScannerReusable() throws Exception {
+        Context app = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        File photo = receiptPhoto(app, false, "WILLYS KISTA", "HAVREMJOLK\t21,90", "ATT BETALA\t21,90 SEK");
+        AtomicInteger completedPasses = new AtomicInteger();
+        try (LocalReceiptScanner scanner = new LocalReceiptScanner()) {
+            try {
+                scanner.scan(photo, Locale.US, new LocalReceiptScanner.Control() {
+                    @Override public boolean isCancelled() { return completedPasses.get() > 0; }
+                    @Override public void onPass(LocalReceiptScanner.PassReport pass) {
+                        completedPasses.incrementAndGet();
+                    }
+                });
+                fail("A cancelled read must not return an extraction.");
+            } catch (InterruptedIOException expected) {
+                assertEquals(1, completedPasses.get());
+            }
+            ReceiptExtraction resumed = scanner.scan(photo, Locale.US);
+            assertEquals("WILLYS KISTA", resumed.merchant);
+            assertEquals(21.90, resumed.total, .001);
+        } finally {
+            photo.delete();
+        }
+    }
+
+    @Test public void inspectionReportWithoutAPurchaseStopsAfterTheFirstReadablePass() throws Exception {
+        Context app = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        File photo = receiptPhoto(app, false, "VEHICLE INSPECTION REPORT", "Example Garage",
+                "Date 2026-11-11", "Inspection result: passed", "Mileage: 123450 km",
+                "Next inspection 2027-11-11");
+        AtomicInteger passes = new AtomicInteger();
+        try (LocalReceiptScanner scanner = new LocalReceiptScanner()) {
+            ReceiptExtraction scan = scanner.scan(photo, Locale.UK, new LocalReceiptScanner.Control() {
+                @Override public boolean isCancelled() { return false; }
+                @Override public void onPass(LocalReceiptScanner.PassReport pass) { passes.incrementAndGet(); }
+            });
+            assertNull(scan.totalMinor);
+            assertFalse(ReceiptScanSelection.complete(scan));
+            assertEquals(1, passes.get());
         } finally {
             photo.delete();
         }

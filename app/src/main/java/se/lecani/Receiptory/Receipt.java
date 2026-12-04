@@ -26,6 +26,7 @@ public class Receipt {
     public long aiScannedAt;
     public String aiScanError;
     public boolean itemsNeedReview;
+    ReceiptScanDetails scanDetails = new ReceiptScanDetails();
 
     public Receipt(
             String id,
@@ -141,6 +142,7 @@ public class Receipt {
                 json.optString("aiScanError", "")
         );
         receipt.itemsNeedReview = json.optBoolean("itemsNeedReview");
+        receipt.scanDetails = ReceiptScanDetails.fromJson(json.optJSONObject("scanDetails"));
         return receipt;
     }
 
@@ -152,7 +154,7 @@ public class Receipt {
         }
 
         json.put("id", id);
-        json.put("schemaVersion", 2);
+        json.put("schemaVersion", 3);
         json.put("categoryId", categoryId);
         json.put("merchant", merchant);
         json.put("date", date);
@@ -162,6 +164,7 @@ public class Receipt {
         json.put("rawText", rawText);
         json.put("createdAt", createdAt);
         json.put("aiScanStatus", aiScanStatus);
+        json.put("scanDetails", scanDetails.toJson());
         if (itemsNeedReview) {
             json.put("itemsNeedReview", true);
         }
