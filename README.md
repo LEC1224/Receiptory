@@ -5,16 +5,22 @@ Receiptory är en Android-app för att fotografera, skanna och ordna kvitton. [H
 ## Skanna och spara
 
 - Fotografera ett kvitto och välj **Scan receipt**. Appen läser butik, datum, totalbelopp och varurader och föreslår en kategori.
-- Skanningen sker på telefonen, även första gången efter installation. Ingen uppkoppling, API-nyckel, server eller skanningskredit behövs.
+- **On device** är förvalt och fungerar även i flygplansläge från första skanningen. När appen läser om ett svårt kvitto kan du välja **Use current reading** för att spara det resultat som redan finns. **Scan again** på ett sparat kvitto gör den noggrannare lokala läsningen.
 - Öppna **Review & edit** om något saknas eller om beloppen inte stämmer. Okända datum och belopp lämnas tomma. Bilden och den lästa texten finns kvar för kontroll.
 - Du kan spara kvitton manuellt och skanna dem senare, ett i taget eller i grupp. Appen kommer ihåg när du flyttar ett kvitto till en annan kategori för samma butik.
 - Använd **Settings → Local backup** för att exportera eller återställa dina kvitton och foton som en ZIP-fil.
 
-Appen har stöd för Android 6.0 (API 23) och senare, inklusive 32- och 64-bitars ARM. OCR-modellen är inbyggd och läser latinsk skrift. Tolkningen är främst anpassad för svenska och engelska kvitton. Svårlästa foton, ovanliga layouter och andra språk kan behöva rättas manuellt.
+Appen har stöd för Android 7.0 (API 24) och senare, inklusive 32- och 64-bitars ARM. OCR-modellen är inbyggd och läser latinsk skrift. Tolkningen är främst anpassad för svenska och engelska kvitton. Svårlästa foton, ovanliga layouter och andra språk kan behöva rättas manuellt.
+
+## Anslut egen AI
+
+Välj **Settings → Scan provider**. OpenAI använder din egen API-nyckel och GPT-6 Luna. Claude använder en Anthropic API-nyckel och Claude Haiku 5.5. För **OpenAI-compatible API** anger du hela HTTPS-adressen till din chat completions-endpoint, modell-ID och eventuell nyckel. För **Codex on my computer** använder du inloggningen på din egen dator. [Anvisningar för Codex](companion/README.md)
+
+Med en ansluten leverantör visas kvittot så snart den första användbara lokala läsningen är klar. Om något behöver kontrolleras skickar appen numrerade textrader till leverantören i bakgrunden. Foton stannar på telefonen. Öppna **Review AI suggestions** för att granska ändringarna och välj **Apply** för att spara dem. På ett redan sparat kvitto kan du starta kontrollen själv. Gruppskanningar sker på telefonen. Välj **On device** för att koppla från och ta bort den sparade nyckeln.
 
 ## Bygg och testa
 
-Bygg med JDK 17 och Android SDK 35:
+Bygg med JDK 17 och Android SDK 36:
 
 ```powershell
 .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest

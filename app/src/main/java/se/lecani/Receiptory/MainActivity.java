@@ -95,8 +95,9 @@ import static se.lecani.Receiptory.ReceiptExtraction.Field.*;
 
 public class MainActivity extends ComponentActivity {
     private static final int CAMERA_PERMISSION_REQUEST = 42;
-    private static final String PRIVACY_POLICY_URL = "https://github.com/LEC1224/Receiptory/blob/master/PRIVACY_POLICY.md";
-    private static final String TERMS_URL = "https://github.com/LEC1224/Receiptory/blob/master/TERMS.md";
+    private static final String RELEASE_DOCS = "https://github.com/LEC1224/Receiptory/blob/3957efb81e1445b91dd530e823a2d7729f250d5a/";
+    private static final String PRIVACY_POLICY_URL = RELEASE_DOCS + "PRIVACY_POLICY.md";
+    private static final String TERMS_URL = RELEASE_DOCS + "TERMS.md";
     private static final String[] CATEGORY_ICONS = {
             "🧾", "🛒", "🍽", "🛠", "💻", "📱", "⛽", "🏥", "🏠", "👕",
             "✈", "🏨", "☕", "🎁", "🎓", "⚡", "🧴", "🧰", "📦", "💳"
@@ -118,6 +119,9 @@ public class MainActivity extends ComponentActivity {
     private FrameLayout root;
     private ReceiptStore receiptStore;
     private SettingsStore settingsStore;
+    private AiConnection aiConnection = AiConnection.OFFLINE;
+    private ReceiptAiClient aiClient;
+    private okhttp3.Call activeAiCall;
     private ImageCapture imageCapture;
     private DateFilter activeFilter = DateFilter.all();
     private Palette palette;
@@ -143,6 +147,11 @@ public class MainActivity extends ComponentActivity {
         receiptStore = new ReceiptStore(this);
         receiptStore.ensureDefaultCategories();
         settingsStore = new SettingsStore(this);
+        try {
+            aiConnection = AiConnection.load(this);
+        } catch (Exception unreadable) {
+            toast("Reconnect your AI provider in Settings. On-device scanning is available.");
+        }
         palette = Palette.from(this, settingsStore.getTheme());
         registerBackupRestoreLaunchers();
         applySystemBars();
@@ -205,6 +214,7 @@ public class MainActivity extends ComponentActivity {
 
     @Override
     protected void onDestroy() {
+        cancelAiCall();
         if (activeScan != null) {
             activeScan.cancelled = true;
             activeScan = null;
@@ -397,7 +407,7 @@ public class MainActivity extends ComponentActivity {
                     receipt.itemsNeedReview = extraction.itemsNeedReview;
                     try {
                         receiptStore.addScannedReceipt(receipt);
-                        showReceiptDetail(receipt.id);
+                        showReceiptDetail(receipt.id, false, session.quickForAi);
                     } catch (java.io.IOException failure) {
                         storedPhoto.delete();
                         toast("Could not save the scanned receipt.");
@@ -458,11 +468,16 @@ public class MainActivity extends ComponentActivity {
         return receiptStore.getCategory(settingsStore.categoryForMerchant(merchantId, merchant));
     }
 
+    private String scanCategoryName(String merchantId, String merchant, List<ReceiptItem> items) {
+        Category remembered = rememberedCategory(merchantId, merchant);
+        if (remembered != null) return remembered.name;
+        String name = ReceiptCategorizer.suggest(merchantId, merchant, items);
+        return settingsStore.allowSuggestedCategories() || categoryIdForName(name) != null ? name : "Other";
+    }
+
     private String resolveCategoryId(String merchantId, String merchant, List<ReceiptItem> items) {
         Category remembered = rememberedCategory(merchantId, merchant);
-        if (remembered != null) {
-            return remembered.id;
-        }
+        if (remembered != null) return remembered.id;
         String name = ReceiptCategorizer.suggest(merchantId, merchant, items);
         String existing = categoryIdForName(name);
         if (existing != null) return existing;
@@ -506,8 +521,10 @@ public class MainActivity extends ComponentActivity {
         content.addView(appearanceCard, matchWrap());
 
         LinearLayout scanCard = card();
-        scanCard.addView(label("Offline scanning"));
-        scanCard.addView(subtitle("Receiptory reads photos on this device and remembers your category choices for each store."));
+        scanCard.addView(label("Receipt scanning"));
+        Button connection = secondaryButton("Scan provider · " + aiConnection.provider.label);
+        scanCard.addView(connection, compactButtonParams());
+        connection.setOnClickListener(v -> chooseScanProvider(connection));
         CheckBox allowSuggestedCategories = new CheckBox(this);
         allowSuggestedCategories.setText("Suggest new categories");
         allowSuggestedCategories.setTextColor(palette.text);
@@ -624,13 +641,94 @@ public class MainActivity extends ComponentActivity {
         });
     }
 
+    private void chooseScanProvider(Button button) {
+        AiConnection.Provider[] providers = AiConnection.Provider.values();
+        String[] names = new String[providers.length];
+        for (int i = 0; i < providers.length; i++) names[i] = providers[i].label;
+        new AlertDialog.Builder(this).setTitle("Scan provider")
+                .setSingleChoiceItems(names, aiConnection.provider.ordinal(), (dialog, index) -> {
+                    dialog.dismiss();
+                    AiConnection.Provider selected = providers[index];
+                    if (selected == AiConnection.Provider.OFFLINE) {
+                        saveAiConnection(AiConnection.OFFLINE, button);
+                    } else {
+                        configureScanProvider(selected, button);
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void configureScanProvider(AiConnection.Provider provider, Button button) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(12), dp(20), dp(12));
+        form.addView(subtitle("Uncertain new scans send recognized receipt text to this provider. You can also check a saved receipt. Photos stay on your device. Your provider’s charges or usage limits apply."));
+        boolean same = aiConnection.provider == provider;
+        boolean codex = provider == AiConnection.Provider.CODEX;
+        if (codex) {
+            form.addView(subtitle("Enter the HTTPS /scan address and pairing token from the computer where you signed in to Codex."));
+            Button setup = secondaryButton("Set up the Codex companion");
+            setup.setOnClickListener(v -> openExternalUrl(RELEASE_DOCS + "companion/README.md"));
+            form.addView(setup);
+        }
+        if (!provider.customUrl()) form.addView(subtitle("Model · " + provider.model));
+        EditText url = input(codex ? "HTTPS companion URL" : "HTTPS chat completions URL");
+        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        if (provider.customUrl()) {
+            form.addView(url);
+            if (same) url.setText(aiConnection.url);
+        }
+        EditText model = input("Model ID");
+        if (provider == AiConnection.Provider.CUSTOM) {
+            form.addView(model);
+            if (same) model.setText(aiConnection.model);
+        }
+        String credential = codex ? "Pairing token" : provider == AiConnection.Provider.CUSTOM ? "API key (optional)" : "API key";
+        EditText key = input(credential);
+        key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        key.setSingleLine(true);
+        key.setSaveEnabled(false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) key.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        form.addView(key);
+        if (same && !aiConnection.key.isEmpty()) form.addView(subtitle("Leave the credential blank to keep it for the same address. Choosing On device removes the saved connection."));
+        TextView error = subtitle("");
+        error.setVisibility(View.GONE);
+        form.addView(error);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(provider.label).setView(scroll)
+                .setPositiveButton("Save connection", null).setNegativeButton("Cancel", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                AiConnection value = AiConnection.configure(provider, url.getText().toString(),
+                        model.getText().toString(), key.getText().toString(), aiConnection);
+                if (saveAiConnection(value, button)) dialog.dismiss();
+            } catch (IllegalArgumentException invalid) {
+                error.setText(invalid.getMessage());
+                error.setVisibility(View.VISIBLE);
+            }
+        }));
+        dialog.show();
+    }
+
+    private boolean saveAiConnection(AiConnection value, Button button) {
+        try {
+            value.save(this);
+            aiConnection = value;
+            button.setText("Scan provider · " + value.provider.label);
+            return true;
+        } catch (Exception failure) {
+            toast("Could not save the connection in protected device storage.");
+            return false;
+        }
+    }
+
     private void showTrustAndPrivacy() {
         ScrollView scrollView = page("Trust and privacy", this::showSettings);
         LinearLayout content = (LinearLayout) scrollView.getChildAt(0);
 
         LinearLayout localCard = card();
         localCard.addView(label("Stored on this device"));
-        localCard.addView(subtitle("Your receipt photos, text, items, totals, categories, and preferences are stored here. Scanning works offline and does not upload your receipts."));
+        localCard.addView(subtitle("Your receipts and photos are stored on this device. If you connect an AI provider, it receives recognized receipt text for the scans it checks. Receipt photos stay on this device during scanning."));
         content.addView(localCard, matchWrap());
 
         LinearLayout controlCard = card();
@@ -833,6 +931,10 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void showReceiptDetail(String receiptId, boolean fromArchiveView) {
+        showReceiptDetail(receiptId, fromArchiveView, false);
+    }
+
+    private void showReceiptDetail(String receiptId, boolean fromArchiveView, boolean checkUncertain) {
         Receipt receipt = receiptStore.getReceipt(receiptId);
         if (receipt == null) {
             if (fromArchiveView) {
@@ -870,6 +972,17 @@ public class MainActivity extends ComponentActivity {
         Button edit = iconButtonText(R.drawable.ic_edit, review ? "Review & edit" : "Edit receipt");
         content.addView(edit, compactButtonParams());
         edit.setOnClickListener(view -> showEditReceipt(receipt.id));
+        if (aiConnection.provider != AiConnection.Provider.OFFLINE && !receipt.rawText.trim().isEmpty()
+                && !ReceiptDocument.isNonReceipt(receipt.rawText)) {
+            Button check = secondaryButton("Check with " + aiConnection.provider.label);
+            content.addView(check, compactButtonParams());
+            TextView result = subtitle("");
+            result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            result.setVisibility(View.GONE);
+            content.addView(result, matchWrap());
+            check.setOnClickListener(v -> checkWithAi(receipt, check, result, fromArchiveView));
+            if (checkUncertain && review) check.performClick();
+        }
 
         if (hasPhoto(receipt)) {
             Button scan = iconButtonText(R.drawable.ic_spark, receipt.isAiExtracted() ? "Scan again"
@@ -1296,7 +1409,7 @@ public class MainActivity extends ComponentActivity {
             }
             Receipt safe = ReceiptRescan.merge(saved, scan, ReceiptRescan.Mode.IMPROVE, System.currentTimeMillis());
             Receipt proposal = ReceiptRescan.merge(saved, scan, ReceiptRescan.Mode.ACCEPT_LEGACY, System.currentTimeMillis());
-            String changes = describeChanges(safe, proposal);
+            String changes = describeChanges(safe, proposal, 5);
             if (changes.isEmpty()) {
                 applyRescan(saved, scan, ReceiptRescan.Mode.IMPROVE);
                 back.run();
@@ -1359,7 +1472,7 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    private String describeChanges(Receipt saved, Receipt proposed) {
+    private String describeChanges(Receipt saved, Receipt proposed, int itemLimit) {
         List<String> changes = new ArrayList<>();
         if (!saved.merchant.equals(proposed.merchant)) changes.add("Store: " + saved.merchant + " → " + proposed.merchant);
         if (!saved.date.equals(proposed.date)) changes.add("Date: " + saved.date + " → " + proposed.date);
@@ -1370,13 +1483,129 @@ public class MainActivity extends ComponentActivity {
         }
         if (!ReceiptRescan.sameItems(saved.items, proposed.items)) {
             changes.add("Item details: " + saved.items.size() + " saved lines → " + proposed.items.size() + " scanned lines");
-            for (int i = 0; i < Math.min(5, proposed.items.size()); i++) {
+            for (int i = 0; i < Math.min(itemLimit, proposed.items.size()); i++) {
                 ReceiptItem item = proposed.items.get(i);
                 changes.add(item.name + " · " + money(item.cost, currencyFor(proposed)));
             }
-            if (proposed.items.size() > 5) changes.add("…");
+            if (proposed.items.size() > itemLimit) changes.add("…");
         }
         return android.text.TextUtils.join("\n", changes);
+    }
+
+    private void cancelAiCall() {
+        if (activeAiCall != null) activeAiCall.cancel();
+        activeAiCall = null;
+    }
+
+    private boolean hasNetwork() {
+        android.net.ConnectivityManager manager = getSystemService(android.net.ConnectivityManager.class);
+        return manager != null && manager.getActiveNetwork() != null;
+    }
+
+    private void checkWithAi(Receipt saved, Button button, TextView status, boolean archived) {
+        AiConnection connection = aiConnection;
+        ReceiptAiRows rows = new ReceiptAiRows(saved.rawText);
+        status.setVisibility(View.VISIBLE);
+        if (!hasNetwork()) {
+            status.setText("Offline. You can scan again on this device or check with your provider when connected.");
+            return;
+        }
+        if (rows.lines.isEmpty()) {
+            status.setText("There is no readable receipt text to send.");
+            return;
+        }
+        okhttp3.Call call;
+        try {
+            if (aiClient == null) aiClient = new ReceiptAiClient(this);
+            call = aiClient.newCall(connection, rows);
+        } catch (Exception invalid) {
+            status.setText("Could not start the check. Review the connection in Settings.");
+            return;
+        }
+        cancelAiCall();
+        activeAiCall = call;
+        Runnable retry = () -> {
+            button.setText("Check with " + connection.provider.label);
+            button.setOnClickListener(v -> checkWithAi(saved, button, status, archived));
+        };
+        status.setText("Checking receipt text with " + connection.provider.label + "…");
+        button.setText("Cancel AI check");
+        button.setOnClickListener(v -> {
+            cancelAiCall();
+            status.setText("AI check canceled.");
+            retry.run();
+        });
+        call.enqueue(new okhttp3.Callback() {
+            @Override public void onFailure(okhttp3.Call request, java.io.IOException error) {
+                failed("Could not reach the provider in time. Check your connection and try again.");
+            }
+            @Override public void onResponse(okhttp3.Call request, okhttp3.Response response) {
+                org.json.JSONObject selection;
+                try (response) {
+                    selection = ReceiptAiClient.read(response, connection.provider);
+                } catch (java.io.IOException error) {
+                    // Network exceptions can contain endpoint details. Display only our known status messages.
+                    failed(ReceiptAiClient.statusMessage(response.code()));
+                    return;
+                } catch (org.json.JSONException invalid) {
+                    failed("The provider returned an unreadable reply.");
+                    return;
+                }
+                runOnUiThread(() -> {
+                    if (activeAiCall != call || receiptStore.getReceipt(saved.id) != saved) return;
+                    activeAiCall = null;
+                    retry.run();
+                    try {
+                        Receipt proposed = rows.propose(saved, selection, Locale.getDefault());
+                        showAiSuggestions(saved, proposed, archived, button, status, retry);
+                    } catch (org.json.JSONException invalid) {
+                        status.setText("The provider selected rows that could not be verified.");
+                    }
+                });
+            }
+            private void failed(String reason) {
+                runOnUiThread(() -> {
+                    if (activeAiCall != call) return;
+                    activeAiCall = null;
+                    status.setText(reason);
+                    retry.run();
+                });
+            }
+        });
+    }
+
+    private void showAiSuggestions(Receipt saved, Receipt proposed, boolean archived, Button button,
+                                   TextView status, Runnable retry) {
+        String changes = describeChanges(saved, proposed, Integer.MAX_VALUE);
+        if (changes.isEmpty()) {
+            status.setText("No supported changes found in the receipt text.");
+            return;
+        }
+        Category category = receiptStore.getCategory(saved.categoryId);
+        boolean categorize = proposed.scanDetails.suggestedCategory || category == null;
+        if (categorize) {
+            String name = scanCategoryName(proposed.scanDetails.merchantId, proposed.merchant, proposed.items);
+            if (category == null || !category.name.equalsIgnoreCase(name)) changes += "\nCategory: " + name;
+        }
+        String preview = changes;
+        status.setVisibility(View.GONE);
+        button.setText("Review AI suggestions");
+        button.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Apply these receipt changes?").setMessage(preview)
+                .setNegativeButton("Keep receipt", (d, w) -> retry.run())
+                .setPositiveButton("Apply", (d, w) -> {
+                    if (receiptStore.getReceipt(saved.id) != saved) return;
+                    if (categorize) {
+                        proposed.categoryId = resolveCategoryId(proposed.scanDetails.merchantId, proposed.merchant, proposed.items);
+                        proposed.scanDetails.suggestedCategory = rememberedCategory(proposed.scanDetails.merchantId, proposed.merchant) == null;
+                    }
+                    try {
+                        receiptStore.replaceScannedReceipt(saved, proposed);
+                        showReceiptDetail(saved.id, archived);
+                    } catch (java.io.IOException failure) {
+                        toast("Could not save the suggested changes.");
+                    }
+                }).show());
     }
 
     private void markReceiptScanFailed(Receipt receipt, Exception exception) {
@@ -1438,6 +1667,7 @@ public class MainActivity extends ComponentActivity {
         final boolean archived;
         final TextView status;
         final Button accept;
+        final boolean quickForAi;
         volatile boolean useReading;
         volatile boolean cancelled;
         volatile String prefix = "";
@@ -1448,11 +1678,16 @@ public class MainActivity extends ComponentActivity {
             this.archived = archived;
             this.status = status;
             this.accept = accept;
+            quickForAi = capturePath != null && aiConnection.provider != AiConnection.Provider.OFFLINE && hasNetwork();
         }
 
         @Override public boolean useCurrentReading() { return useReading; }
 
         @Override public void onReadingReady(ReceiptExtraction first) {
+            if (quickForAi) {
+                useReading = true;
+                return;
+            }
             if (receiptId == null && capturePath == null) return;
             runOnUiThread(() -> {
                 if (activeScan != this || cancelled) return;
@@ -2977,6 +3212,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void transitionRootView(View view, int backgroundColor) {
+        cancelAiCall();
         pageBackCallback.setEnabled(currentBackAction != null);
         root.setBackgroundColor(backgroundColor);
         List<View> oldViews = new ArrayList<>();
